@@ -13,9 +13,13 @@ encoding = tiktoken.get_encoding("cl100k_base")
 
 def chat_completion_with_retries(model: str, sys_prompt: str, prompt: str, max_retries: int = 5, retry_interval_sec: int = 20, top_logprobs=0, response_format=None, **kwargs) -> Mapping:
 
-    api_key = os.getenv("OPENAI_API_KEY")
+    use_target = model.lower().startswith("qwen")
+    api_key = (os.getenv("TARGET_API_KEY") if use_target else None) or os.getenv("OPENAI_API_KEY")
+    base_url = (os.getenv("TARGET_BASE_URL") if use_target else None) or os.getenv(
+        "OPENAI_API_BASE", "https://openrouter.ai/api/v1"
+    )
     client = OpenAI(api_key=api_key,
-                    base_url="https://openrouter.ai/api/v1")
+                    base_url=base_url, timeout=120.0)
 
     for n_attempts_remaining in range(max_retries, 0, -1):
         try:
@@ -27,6 +31,9 @@ def chat_completion_with_retries(model: str, sys_prompt: str, prompt: str, max_r
                 ],
                 **kwargs
             }
+            if use_target:
+                create_params["extra_body"] = {"enable_thinking": False}
+
 
             if top_logprobs > 0:
                 create_params["logprobs"] = True
@@ -74,7 +81,8 @@ def claude_completion_with_retries(model: str, sys_prompt: str, prompt: str, max
         str: Response text content, or empty string if failed
     """
     api_key = os.getenv("OPENAI_API_KEY")
-    client = OpenAI(api_key=api_key, base_url="https://openrouter.ai/api/v1")
+    base_url = os.getenv("OPENAI_API_BASE", "https://openrouter.ai/api/v1")
+    client = OpenAI(api_key=api_key, base_url=base_url)
 
     for n_attempts_remaining in range(max_retries, 0, -1):
         try:
@@ -127,19 +135,19 @@ def get_embedding_with_retries(text: str, model: str = "text-embedding-ada-002",
     # Truncate text if too long
     text = truncate_text(text, max_tokens)
 
-    # Use OPENAI_API_KEY2 for direct OpenAI embedding API (not OpenRouter)
-    api_key = os.getenv("OPENAI_API_KEY2")
+    api_key = os.getenv("OPENAI_API_KEY2") or os.getenv("OPENAI_API_KEY")
     if not api_key:
-        print("Warning: OPENAI_API_KEY2 not found in environment variables (required for embeddings)")
+        print("Warning: no embedding API key found in environment variables")
         return None
 
-    # Use direct OpenAI API (not through openrouter)
-    client = OpenAI(api_key=api_key)
+    base_url = os.getenv("OPENAI_EMBEDDING_API_BASE") or os.getenv("OPENAI_API_BASE")
+    embedding_model = os.getenv("OPENAI_EMBEDDING_MODEL", model)
+    client = OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
 
     for n_attempts_remaining in range(max_retries, 0, -1):
         try:
             response = client.embeddings.create(
-                model=model,
+                model=embedding_model,
                 input=text
             )
 
