@@ -6,6 +6,13 @@ from .openai_helpers import chat_completion_with_retries
 from .cross_episode_memory import CrossEpisodeMemory
 from .utils import generate_trajectory_summary, generate_history_summary
 
+
+def normalize_action_option(action):
+    """Return a usable text action when a provider emits JSON null or blank."""
+    if not isinstance(action, str) or not action.strip():
+        return "look"
+    return action.strip()
+
 class JitRLAgent:
     def __init__(self, args, guiding_prompt: str = None):
         self.guiding_prompt = guiding_prompt or "Explore the environment and try to maximize your score."
@@ -680,7 +687,7 @@ KEY RULES:
                 reasoning_key = f"reasoning{i}"
                 option_key = f"option{i}"
                 reasoning = json_response.get(reasoning_key, "No reasoning provided")
-                option = json_response.get(option_key, "look")
+                option = normalize_action_option(json_response.get(option_key))
                 all_reasonings[i] = reasoning
                 all_options[i] = option
 
