@@ -67,6 +67,8 @@ def parse_args():
     # Evaluation LLM model (for step scoring)
     parser.add_argument('--eval_llm_model', type=str, default='google/gemini-2.5-flash',
                     help='LLM model for evaluating step scores in cross-episode memory.')
+    parser.add_argument('--eval_max_tokens', type=int, default=12000,
+                    help='Maximum output tokens for reflective step scoring (provider cap: 16384).')
 
     return parser.parse_args()
 

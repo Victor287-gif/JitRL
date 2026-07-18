@@ -227,7 +227,18 @@ Output only the numerical score (e.g., 0.65):"""
         return 0.0
 
 
-def evaluate_step_scores_with_llm(game_history, state, final_score, success, llm_model="google/gemini-2.5-flash", temperature=0.8):
+def _fallback_step_scores(game_history, reason, valid_steps=0):
+    return (
+        [entry.get("reward", 0) for entry in game_history],
+        ["No reasoning available" for _ in game_history],
+        {
+            "source": "environment_fallback",
+            "valid_steps": valid_steps,
+            "fallback_reason": reason,
+        },
+    )
+
+def evaluate_step_scores_with_llm(game_history, state, final_score, success, llm_model="google/gemini-2.5-flash", temperature=0.8, max_tokens=12000):
     """
     Use LLM to assign scores for each step in the trajectory.
 
@@ -237,12 +248,13 @@ def evaluate_step_scores_with_llm(game_history, state, final_score, success, llm
         success: Whether successful
         llm_model: LLM model to use
         temperature: LLM temperature parameter
+        max_tokens: Maximum output tokens for the evaluator response
 
     Returns:
-        list: Score list for each step
+        tuple: Step scores, step reasonings, and evaluator diagnostics
     """
     if not game_history:
-        return []
+        return _fallback_step_scores(game_history, "empty_game_history")
 
     trajectory_text = ""
     for i, entry in enumerate(game_history):
@@ -329,14 +341,14 @@ Provide complete JSON response:"""
                     model=llm_model,
                     sys_prompt=sys_prompt,
                     prompt=user_prompt,
-                    max_tokens=20000,
+                    max_tokens=max_tokens,
                     temperature=temperature,
                     response_format=response_format
                 )
     except Exception as e:
         print(f"[Error] LLM call failed: {e}")
         print("[Warning] Falling back to reward-based scoring")
-        return [entry.get('reward', 0) for entry in game_history], ["No reasoning available" for _ in game_history]
+        return _fallback_step_scores(game_history, f"llm_call_failed:{type(e).__name__}")
 
     if response and hasattr(response, 'choices') and response.choices:
         scores_text = response.choices[0].message.content.strip()
@@ -352,7 +364,7 @@ Provide complete JSON response:"""
             print(f"[Warning] JSON decode error: {e}")
             print(f"[Warning] Problematic JSON text (first 500 chars): {scores_text[:500]}")
             print(f"[Warning] Falling back to reward-based scoring")
-            return [entry.get('reward', 0) for entry in game_history], ["No reasoning available" for _ in game_history]
+            return _fallback_step_scores(game_history, "json_decode_failed")
 
         if isinstance(response_data, dict):
             if 'step_analysis' in response_data:
@@ -392,25 +404,32 @@ Provide complete JSON response:"""
                 if missing_steps:
                     print(f"[Warning] LLM missed analyzing steps: {missing_steps}")
                     print(f"[Info] Filled missing steps with score 0")
+                    return _fallback_step_scores(
+                        game_history, "incomplete_step_coverage", len(game_history) - len(missing_steps)
+                    )
 
                 if 'overall_assessment' in response_data:
                     print(f"Overall Assessment: {response_data['overall_assessment']}")
                     print("=" * 50)
             else:
                 print(f"[Warning] No step_analysis found in JSON format: {response_data}")
-                return [entry.get('reward', 0) for entry in game_history], ["No reasoning available" for _ in game_history]
+                return _fallback_step_scores(game_history, "missing_step_analysis")
         elif isinstance(response_data, list):
-            scores = response_data
-            reasonings = ["Legacy format - no reasoning available" for _ in game_history]
+            print("[Warning] Legacy list response is not accepted for reflective scoring")
+            return _fallback_step_scores(game_history, "unexpected_json_format")
         else:
             print(f"[Warning] Unexpected JSON format: {response_data}")
-            return [entry.get('reward', 0) for entry in game_history], ["No reasoning available" for _ in game_history]
+            return _fallback_step_scores(game_history, "unexpected_json_format")
 
 
-        return scores, reasonings
+        return scores, reasonings, {
+            "source": "llm_reflective",
+            "valid_steps": len(scores),
+            "fallback_reason": None,
+        }
     else:
         print("[Warning] No valid response from LLM for step scoring")
-        return [entry.get('reward', 0) for entry in game_history], ["No reasoning available" for _ in game_history]
+        return _fallback_step_scores(game_history, "invalid_llm_response")
 
 def generate_history_summary(game_history, current_state=None, llm_model="gpt-5o", temperature=0.8, max_tokens=1000, current_inventory=None):
     """

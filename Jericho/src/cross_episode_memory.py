@@ -15,11 +15,14 @@ except ImportError:
 
 
 class CrossEpisodeMemory:
-    def __init__(self, base_dir: str, gamma: float = 0.95, llm_model: str = "gpt-4", eval_llm_model: str = None, vector_dim: int = 1536, embedding_model: str = "text-embedding-ada-002"):
+    def __init__(self, base_dir: str, gamma: float = 0.95, llm_model: str = "gpt-4", eval_llm_model: str = None, vector_dim: int = 1536, embedding_model: str = "text-embedding-ada-002", eval_max_tokens: int = 12000):
         self.base_dir = base_dir
         self.gamma = gamma
         self.llm_model = llm_model
         self.eval_llm_model = eval_llm_model or llm_model  # Use eval_llm_model if provided, otherwise use llm_model
+        if not 1 <= eval_max_tokens <= 16384:
+            raise ValueError("eval_max_tokens must be between 1 and 16384")
+        self.eval_max_tokens = eval_max_tokens
         self.vector_dim = vector_dim
         self.embedding_model = embedding_model
         os.makedirs(self.base_dir, exist_ok=True)
@@ -258,9 +261,11 @@ class CrossEpisodeMemory:
 
         # Extract future rewards from current step to end of episode
         future_rewards = []
+        step_score_source = episode_data.get('step_score_source', 'environment_fallback')
+        reward_key = 'llm_step_score' if step_score_source == 'llm_reflective' else 'reward'
 
         for u in range(step_index, len(steps)):
-            future_rewards.append(steps[u].get('llm_step_score', 0) if steps[u].get('llm_step_score', 0) != 0 else steps[u].get('reward', 0))
+            future_rewards.append(steps[u].get(reward_key, 0))
 
         # Prepare step metadata
         step_metadata = {
@@ -282,6 +287,9 @@ class CrossEpisodeMemory:
         self.step_metadata.append(step_metadata)
 
         print(f"Stored step {step_index} in dual vector database (history: {self.history_index.ntotal}, state: {self.state_index.ntotal})")
+
+    def _calculate_discounted_return(self, future_rewards):
+        return sum((self.gamma ** u) * reward for u, reward in enumerate(future_rewards))
 
     def search_similar_steps(self, query_states: List[str], query_actions: List[str], k: int = 5, current_summary: str = None) -> List[Dict[str, Any]]:
         """Search for similar steps in the dual vector database.
@@ -433,12 +441,7 @@ class CrossEpisodeMemory:
 
             # Calculate discounted return using stored future rewards and current gamma
             future_rewards = metadata.get('future_rewards', [])
-            discounted_return = 0.0
-            for u, step_reward in enumerate(future_rewards):
-                llm_step_score = step_data.get('llm_step_score', 0)
-                discount = self.gamma ** u
-                discounted_return += discount * (step_reward if step_reward != 0 else llm_step_score)
-                # discounted_return += discount * (step_reward + llm_step_score)
+            discounted_return = self._calculate_discounted_return(future_rewards)
 
             result = {
                 'step': step_data,
@@ -597,14 +600,18 @@ class CrossEpisodeMemory:
         }
 
         print(f"Evaluating step scores for episode with {len(game_history)} steps using model: {self.eval_llm_model}...")
-        step_scores, step_reasonings = evaluate_step_scores_with_llm(
+        step_scores, step_reasonings, evaluator_diagnostic = evaluate_step_scores_with_llm(
                 game_history=game_history,
                 state=state,
                 final_score=final_score,
                 success=success,
                 llm_model=self.eval_llm_model,
-                temperature=0.8
+                temperature=0.8,
+                max_tokens=self.eval_max_tokens
             )
+        episode['step_score_source'] = evaluator_diagnostic['source']
+        episode['evaluator_valid_steps'] = evaluator_diagnostic['valid_steps']
+        episode['evaluator_fallback_reason'] = evaluator_diagnostic['fallback_reason']
         print(f"Generated step scores: {step_scores}")
         print(f"Generated step reasonings: {len(step_reasonings)} entries")
 
@@ -619,7 +626,8 @@ class CrossEpisodeMemory:
                 'score': scores[i],
                 'delta_score': delta_scores[i],
                 'llm_step_score': step_scores[i] if i < len(step_scores) else 0,
-                'llm_reasoning': step_reasonings[i] if i < len(step_reasonings) else 'No reasoning available'
+                'llm_reasoning': step_reasonings[i] if i < len(step_reasonings) else 'No reasoning available',
+                'step_score_source': evaluator_diagnostic['source']
             }
             episode['steps'].append(step)
 

@@ -38,11 +38,13 @@ class JitRLAgent:
             gamma = getattr(self.args, 'gamma', 0.95)
             llm_model = getattr(self.args, 'llm_model')
             eval_llm_model = getattr(self.args, 'eval_llm_model', None)
+            eval_max_tokens = getattr(self.args, 'eval_max_tokens', 12000)
             self.cross_mem = CrossEpisodeMemory(
                 self.cross_mem_dir,
                 gamma=gamma,
                 llm_model=llm_model,
-                eval_llm_model=eval_llm_model
+                eval_llm_model=eval_llm_model,
+                eval_max_tokens=eval_max_tokens
             )
 
             # Load the latest guiding prompt from saved history if available and if update is enabled
