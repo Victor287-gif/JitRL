@@ -25,6 +25,8 @@ class JitRLAgent:
         self.exploration_rate = getattr(self.args, 'exploration_rate', 0.65)
         self.exploration_alpha = getattr(self.args, 'exploration_alpha', 1.0)
         self.use_history_prompt = getattr(self.args, 'use_history_prompt', True)
+        self.paper_faithful_policy = getattr(self.args, 'paper_faithful_policy', False)
+        self.policy_beta = getattr(self.args, 'policy_beta', 1.0)
 
         # Cross-episode memory
         if self.enable_cross_mem:
@@ -155,6 +157,9 @@ class JitRLAgent:
         Returns:
             float: Exploration probability between 0.05 and 0.8
         """
+        if getattr(self, 'paper_faithful_policy', False):
+            return self.exploration_rate
+
         import numpy as np
 
         if not action_rewards:
@@ -320,7 +325,7 @@ class JitRLAgent:
                 new_actions_added = True
 
         # If new actions were added, recalculate overall_avg_reward
-        if new_actions_added:
+        if new_actions_added and not getattr(self, 'paper_faithful_policy', False):
             all_avg_rewards = list(action_avg_rewards.values())
             overall_avg_reward = sum(all_avg_rewards) / len(all_avg_rewards) if all_avg_rewards else 0
 
@@ -333,10 +338,18 @@ class JitRLAgent:
         if action_advantages:
             import numpy as np
             adv_values = list(action_advantages.values())
-            
+
+            if getattr(self, 'paper_faithful_policy', False):
+                max_abs = max(abs(adv) for adv in adv_values)
+                normalized_advantages = {
+                    action: adv / max_abs if max_abs > 0 else 0
+                    for action, adv in action_advantages.items()
+                }
             positive_advs = [adv for adv in adv_values if adv > 0]
 
-            if positive_advs:
+            if getattr(self, 'paper_faithful_policy', False):
+                pass
+            elif positive_advs:
                 max_positive = max(positive_advs)
                 normalized_advantages = {action: adv / max_positive for action, adv in action_advantages.items()}
             else:
@@ -364,24 +377,28 @@ class JitRLAgent:
                     raw_advantage = action_advantages.get(action, 0)
                     avg_reward = action_avg_rewards.get(action, 0)
 
-                    # Calculate episode-based weight for normalized advantage
-                    # Weight increases from 1.0 (episode 1) to 1.5 (episode 50)
-                    # Formula: weight = 1.0 + (current_episode / 50) * 0.5
-                    # Clamped to max of 1.5 for episodes beyond 50
-
-                    if self.enable_cross_mem and self.cross_mem:
-                        current_episode = self.cross_mem.current_episode_number
-                        episode_weight = min(1.0 + (current_episode / 50.0) * 0.5, 1.5)
+                    if getattr(self, 'paper_faithful_policy', False):
+                        base_logit = option_data.get('logprob')
+                        if base_logit is None:
+                            probability = option_data.get('normalized_prob', 0)
+                            base_logit = math.log(probability) if probability > 0 else 0.0
+                        policy_beta = getattr(self, 'policy_beta', 1.0)
+                        weighted_normalized_advantage = normalized_advantage * policy_beta
                     else:
-                        episode_weight = 1.0
-                    # episode_weight = 1.5
-
-                    # Apply episode weight to normalized advantage
-                    weighted_normalized_advantage = normalized_advantage * episode_weight
+                        # Calculate episode-based weight for normalized advantage
+                        # Weight increases from 1.0 (episode 1) to 1.5 (episode 50)
+                        # Formula: weight = 1.0 + (current_episode / 50) * 0.5
+                        # Clamped to max of 1.5 for episodes beyond 50
+                        if self.enable_cross_mem and self.cross_mem:
+                            current_episode = self.cross_mem.current_episode_number
+                            episode_weight = min(1.0 + (current_episode / 50.0) * 0.5, 1.5)
+                        else:
+                            episode_weight = 1.0
+                        weighted_normalized_advantage = normalized_advantage * episode_weight
+                        base_logit = option_data.get('normalized_prob', 0)
 
                     # Correct logit (add weighted normalized advantage value)
-                    normalized_prob = option_data.get('normalized_prob', 0)
-                    corrected_logprob = normalized_prob + weighted_normalized_advantage
+                    corrected_logprob = base_logit + weighted_normalized_advantage
                     
                     # Create corrected option data
                     updated_options[option_num] = {
@@ -397,7 +414,7 @@ class JitRLAgent:
                     print(f"  Action: {action}")
                     print(f"    Average reward: {avg_reward:.4f} | Raw advantage: {raw_advantage:.4f}")
                     print(f"    Normalized advantage: {normalized_advantage:.4f}")
-                    print(f"    Original logprob: {normalized_prob:.4f} -> Corrected: {corrected_logprob:.4f}")
+                    print(f"    Original logprob: {base_logit:.4f} -> Corrected: {corrected_logprob:.4f}")
                 else:
                     # If no matching advantage value, keep original value
                     updated_options[option_num] = option_data.copy()

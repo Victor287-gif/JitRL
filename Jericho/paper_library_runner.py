@@ -15,6 +15,8 @@ def parse_paper_args():
     args.retrieval_threshold = 0.95
     args.exploration_rate = 0.65
     args.exploration_alpha = 5.0
+    args.paper_faithful_policy = True
+    args.policy_beta = 1.0
     return args
 
 

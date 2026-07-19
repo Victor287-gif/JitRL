@@ -19,6 +19,8 @@ class PaperRunnerConfigTest(unittest.TestCase):
         self.assertEqual(args.retrieval_threshold, 0.95)
         self.assertEqual(args.exploration_rate, 0.65)
         self.assertEqual(args.exploration_alpha, 5.0)
+        self.assertTrue(getattr(args, "paper_faithful_policy", False))
+        self.assertEqual(getattr(args, "policy_beta", None), 1.0)
 
 
 if __name__ == "__main__":
