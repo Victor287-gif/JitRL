@@ -139,6 +139,32 @@ class ReflectiveEvaluatorTests(unittest.TestCase):
             self.assertEqual(reasonings, ["No reasoning available"])
             self.assertEqual(diagnostic["source"], "environment_fallback")
             self.assertIn(expected_reason, diagnostic["fallback_reason"])
+    def test_malformed_step_analysis_item_falls_back_for_entire_episode(self):
+        history = [
+            {"state": "lobby", "action": "west", "reward": 1},
+            {"state": "stacks", "action": "take book", "reward": 2},
+        ]
+        response = evaluator_response(
+            [
+                {
+                    "step": 0,
+                    "action": "west",
+                    "detailed_reasoning": "Useful route.",
+                    "score": 3,
+                },
+                "malformed evaluator item",
+            ]
+        )
+
+        with patch.object(utils, "chat_completion_with_retries", return_value=response):
+            scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
+                history, "done", 3, False, llm_model="qwen3-32b", max_tokens=12000
+            )
+
+        self.assertEqual(scores, [1, 2])
+        self.assertEqual(reasonings, ["No reasoning available", "No reasoning available"])
+        self.assertEqual(diagnostic["source"], "environment_fallback")
+        self.assertEqual(diagnostic["fallback_reason"], "malformed_step_analysis_item")
     def test_memory_accepts_configurable_evaluator_token_limit(self):
         with patch.object(memory_module.CrossEpisodeMemory, "_init_vector_database"):
             with tempfile.TemporaryDirectory() as base_dir:

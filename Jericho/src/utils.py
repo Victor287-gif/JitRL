@@ -372,6 +372,8 @@ Provide complete JSON response:"""
 
                 analysis_dict = {}
                 for analysis in step_analyses:
+                    if not isinstance(analysis, dict):
+                        return _fallback_step_scores(game_history, "malformed_step_analysis_item")
                     step_num = analysis.get('step', -1)
                     if step_num >= 0:
                         analysis_dict[step_num] = analysis
