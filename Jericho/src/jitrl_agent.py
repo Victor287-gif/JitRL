@@ -27,6 +27,8 @@ class JitRLAgent:
         self.use_history_prompt = getattr(self.args, 'use_history_prompt', True)
         self.paper_faithful_policy = getattr(self.args, 'paper_faithful_policy', False)
         self.policy_beta = getattr(self.args, 'policy_beta', 1.0)
+        self.confidence_advantage = getattr(self.args, 'confidence_advantage', False)
+        self.confidence_prior_strength = getattr(self.args, 'confidence_prior_strength', 1.0)
 
         # Cross-episode memory
         if self.enable_cross_mem:
@@ -360,6 +362,19 @@ class JitRLAgent:
                     normalized_advantages = {action: 0 for action in action_advantages.keys()}
         else:
             normalized_advantages = {}
+
+        memory_supports = {
+            action: len(action_rewards.get(action, []))
+            for action in normalized_advantages
+        }
+        confidence_weights = {action: 1.0 for action in normalized_advantages}
+        if getattr(self, 'confidence_advantage', False):
+            prior_strength = max(0.0, self.confidence_prior_strength)
+            for action, support in memory_supports.items():
+                if support > 0 and prior_strength > 0:
+                    weight = support / (support + prior_strength)
+                    confidence_weights[action] = weight
+                    normalized_advantages[action] *= weight
         
         print(action_rewards)
         # Correct logit values in options_with_logits
@@ -408,7 +423,9 @@ class JitRLAgent:
                         'avg_reward': avg_reward,
                         'raw_advantage': raw_advantage,
                         'token': option_data.get('token', ''),
-                        'normalized_prob': option_data.get('normalized_prob', 0)
+                        'normalized_prob': option_data.get('normalized_prob', 0),
+                        'memory_support': memory_supports.get(action, 0),
+                        'confidence_weight': confidence_weights.get(action, 1.0),
                     }
                     
                     print(f"  Action: {action}")

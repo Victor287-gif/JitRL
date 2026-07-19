@@ -7,7 +7,7 @@ from src.evaluation import GameEvaluator
 def parse_paper_args():
     args = parse_args()
     args.env_step_limit = 60
-    args.eval_runs = 50
+    args.eval_runs = args.paper_eval_runs if args.paper_eval_runs is not None else 50
     args.top_actions = 3
     args.llm_temperature = 0.8
     args.gamma = 0.5

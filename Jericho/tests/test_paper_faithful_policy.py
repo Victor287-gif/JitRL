@@ -107,6 +107,46 @@ class PaperFaithfulPolicyTests(unittest.TestCase):
         self.assertTrue(getattr(agent, "paper_faithful_policy", False))
         self.assertEqual(getattr(agent, "policy_beta", None), 0.75)
 
+    def test_m1_shrinks_known_action_advantages_by_support(self):
+        retrieved = [
+            (0.99, 4.0, {"action": "rare good", "discounted_reward": 4.0}),
+            (0.98, 0.0, {"action": "common bad", "discounted_reward": 0.0}),
+            (0.97, 0.0, {"action": "common bad", "discounted_reward": 0.0}),
+            (0.96, 0.0, {"action": "common bad", "discounted_reward": 0.0}),
+        ]
+        agent = JitRLAgent.__new__(JitRLAgent)
+        agent.paper_faithful_policy = True
+        agent.confidence_advantage = True
+        agent.confidence_prior_strength = 1.0
+        agent.policy_beta = 1.0
+        agent.exploration_rate = 0.65
+        agent.exploration_alpha = 5.0
+        agent.enable_cross_mem = False
+        agent.game_history = []
+        agent.cross_mem = SimpleNamespace(
+            retrieve_similar=lambda **_: retrieved,
+        )
+        options = {
+            1: {"action": "rare good", "normalized_prob": 0.5},
+            2: {"action": "common bad", "normalized_prob": 0.5},
+        }
+
+        updated = agent.update_scores(
+            state_node=SimpleNamespace(state="library"),
+            options_with_logits=options,
+            k=10,
+            r=0.95,
+            memory_text="",
+            info={},
+        )
+
+        self.assertEqual(updated[1].get("memory_support"), 1)
+        self.assertEqual(updated[1].get("confidence_weight"), 0.5)
+        self.assertEqual(updated[1]["normalized_advantage"], 0.5)
+        self.assertEqual(updated[2].get("memory_support"), 3)
+        self.assertEqual(updated[2].get("confidence_weight"), 0.75)
+        self.assertEqual(updated[2]["normalized_advantage"], -0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

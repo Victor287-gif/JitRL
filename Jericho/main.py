@@ -39,6 +39,9 @@ def parse_args():
     parser.add_argument('--agent_type', type=str, default='jitrl', choices=['jitrl', 'naive', 'awm'], help='Method to evaluate.')
 
     parser.add_argument('--eval_runs', type=int, default=50, help='Number of episodes to run for statistical evaluation.')
+    parser.add_argument('--paper_eval_runs', type=int, default=None, help='Optional episode override for paper-configured pilot runs.')
+    parser.add_argument('--confidence_advantage', action=argparse.BooleanOptionalAction, default=False, help='Shrink known-action advantages according to retrieved support.')
+    parser.add_argument('--confidence_prior_strength', type=float, default=1.0, help='Zero-centered prior strength for confidence advantage shrinkage.')
     parser.add_argument('--evol_temperature', default=0.8, type=float, help="Temperature for the evolutionary's LLM.")
 
     # Memory agent parameters
