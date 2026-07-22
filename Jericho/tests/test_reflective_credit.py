@@ -62,48 +62,20 @@ class ReflectiveEvaluatorTests(unittest.TestCase):
         self.assertIsNone(diagnostic["fallback_reason"])
         self.assertEqual(completion.call_args.kwargs["max_tokens"], 12000)
 
-    def test_incomplete_step_coverage_falls_back_for_entire_episode(self):
-        history = [
-            {"state": "lobby", "action": "west", "reward": 1},
-            {"state": "stacks", "action": "take book", "reward": 2},
-        ]
-        response = evaluator_response(
-            [
-                {
-                    "step": 0,
-                    "action": "west",
-                    "detailed_reasoning": "Only the first step was scored.",
-                    "score": 7,
-                }
-            ]
-        )
-
-        with patch.object(utils, "chat_completion_with_retries", return_value=response):
-            scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
-                history, "done", 3, False, llm_model="qwen3-32b", max_tokens=12000
-            )
-
-        self.assertEqual(scores, [1, 2])
-        self.assertEqual(reasonings, ["No reasoning available", "No reasoning available"])
-        self.assertEqual(diagnostic["source"], "environment_fallback")
-        self.assertEqual(diagnostic["valid_steps"], 1)
-        self.assertIn("incomplete_step_coverage", diagnostic["fallback_reason"])
-    def test_api_error_falls_back_with_reason(self):
+    def test_repeated_api_errors_fail_closed(self):
         history = [{"state": "lobby", "action": "look", "reward": -1}]
 
         with patch.object(
             utils, "chat_completion_with_retries", side_effect=RuntimeError("token limit")
-        ):
-            scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
-                history, "lobby", 0, False, llm_model="qwen3-32b", max_tokens=12000
-            )
+        ) as completion:
+            with self.assertRaisesRegex(RuntimeError, "llm_call_failed"):
+                utils.evaluate_step_scores_with_llm(
+                    history, "lobby", 0, False, llm_model="qwen3-32b", max_tokens=12000
+                )
 
-        self.assertEqual(scores, [-1])
-        self.assertEqual(reasonings, ["No reasoning available"])
-        self.assertEqual(diagnostic["source"], "environment_fallback")
-        self.assertEqual(diagnostic["valid_steps"], 0)
-        self.assertIn("llm_call_failed", diagnostic["fallback_reason"])
-    def test_invalid_responses_fall_back_for_entire_episode(self):
+        self.assertEqual(completion.call_count, 3)
+
+    def test_repeated_invalid_responses_fail_closed(self):
         history = [{"state": "lobby", "action": "look", "reward": 3}]
         malformed = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="{not-json"))]
@@ -130,41 +102,81 @@ class ReflectiveEvaluatorTests(unittest.TestCase):
         for name, response, expected_reason in cases:
             with self.subTest(name=name), patch.object(
                 utils, "chat_completion_with_retries", return_value=response
-            ):
-                scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
-                    history, "lobby", 3, False, llm_model="qwen3-32b", max_tokens=12000
-                )
+            ) as completion:
+                with self.assertRaisesRegex(RuntimeError, expected_reason):
+                    utils.evaluate_step_scores_with_llm(
+                        history, "lobby", 3, False, llm_model="qwen3-32b", max_tokens=12000
+                    )
 
-            self.assertEqual(scores, [3])
-            self.assertEqual(reasonings, ["No reasoning available"])
-            self.assertEqual(diagnostic["source"], "environment_fallback")
-            self.assertIn(expected_reason, diagnostic["fallback_reason"])
-    def test_malformed_step_analysis_item_falls_back_for_entire_episode(self):
+            self.assertEqual(completion.call_count, 3)
+    def test_incomplete_step_coverage_retries_until_reflective(self):
         history = [
             {"state": "lobby", "action": "west", "reward": 1},
             {"state": "stacks", "action": "take book", "reward": 2},
         ]
-        response = evaluator_response(
+        incomplete = evaluator_response(
+            [{"step": 0, "action": "west", "detailed_reasoning": "Route.", "score": 3}]
+        )
+        complete = evaluator_response(
             [
-                {
-                    "step": 0,
-                    "action": "west",
-                    "detailed_reasoning": "Useful route.",
-                    "score": 3,
-                },
-                "malformed evaluator item",
+                {"step": 0, "action": "west", "detailed_reasoning": "Route.", "score": 3},
+                {"step": 1, "action": "take book", "detailed_reasoning": "Goal.", "score": 4},
             ]
         )
 
-        with patch.object(utils, "chat_completion_with_retries", return_value=response):
+        with patch.object(
+            utils, "chat_completion_with_retries", side_effect=[incomplete, complete]
+        ) as completion:
             scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
                 history, "done", 3, False, llm_model="qwen3-32b", max_tokens=12000
             )
 
-        self.assertEqual(scores, [1, 2])
-        self.assertEqual(reasonings, ["No reasoning available", "No reasoning available"])
-        self.assertEqual(diagnostic["source"], "environment_fallback")
-        self.assertEqual(diagnostic["fallback_reason"], "malformed_step_analysis_item")
+        self.assertEqual(scores, [3, 4])
+        self.assertEqual(diagnostic["source"], "llm_reflective")
+        self.assertEqual(completion.call_count, 2)
+
+    def test_malformed_step_item_retries_until_reflective(self):
+        history = [
+            {"state": "lobby", "action": "west", "reward": 1},
+            {"state": "stacks", "action": "take book", "reward": 2},
+        ]
+        malformed = evaluator_response(
+            [
+                {"step": 0, "action": "west", "detailed_reasoning": "Route.", "score": 3},
+                "malformed evaluator item",
+            ]
+        )
+        complete = evaluator_response(
+            [
+                {"step": 0, "action": "west", "detailed_reasoning": "Route.", "score": 3},
+                {"step": 1, "action": "take book", "detailed_reasoning": "Goal.", "score": 4},
+            ]
+        )
+
+        with patch.object(
+            utils, "chat_completion_with_retries", side_effect=[malformed, complete]
+        ) as completion:
+            scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
+                history, "done", 3, False, llm_model="qwen3-32b", max_tokens=12000
+            )
+
+        self.assertEqual(scores, [3, 4])
+        self.assertEqual(diagnostic["source"], "llm_reflective")
+        self.assertEqual(completion.call_count, 2)
+
+    def test_repeated_malformed_step_items_fail_closed(self):
+        history = [{"state": "lobby", "action": "look", "reward": 0}]
+        malformed = evaluator_response(["malformed evaluator item"])
+
+        with patch.object(
+            utils, "chat_completion_with_retries", return_value=malformed
+        ) as completion:
+            with self.assertRaisesRegex(RuntimeError, "malformed_step_analysis_item"):
+                utils.evaluate_step_scores_with_llm(
+                    history, "done", 0, False, llm_model="qwen3-32b", max_tokens=12000
+                )
+
+        self.assertEqual(completion.call_count, 3)
     def test_memory_accepts_configurable_evaluator_token_limit(self):
         with patch.object(memory_module.CrossEpisodeMemory, "_init_vector_database"):
             with tempfile.TemporaryDirectory() as base_dir:

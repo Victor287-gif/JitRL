@@ -238,7 +238,10 @@ def _fallback_step_scores(game_history, reason, valid_steps=0):
         },
     )
 
-def evaluate_step_scores_with_llm(game_history, state, final_score, success, llm_model="google/gemini-2.5-flash", temperature=0.8, max_tokens=12000):
+def evaluate_step_scores_with_llm(
+    game_history, state, final_score, success, llm_model="google/gemini-2.5-flash",
+    temperature=0.8, max_tokens=12000, _validation_attempt=1, _max_validation_attempts=3
+):
     """
     Use LLM to assign scores for each step in the trajectory.
 
@@ -255,6 +258,22 @@ def evaluate_step_scores_with_llm(game_history, state, final_score, success, llm
     """
     if not game_history:
         return _fallback_step_scores(game_history, "empty_game_history")
+
+    def _retry_reflective_evaluation(reason):
+        if _validation_attempt >= _max_validation_attempts:
+            raise RuntimeError(
+                f"reflective_evaluator_failed_after_{_max_validation_attempts}_attempts:{reason}"
+            )
+        print(
+            f"[Warning] Invalid reflective evaluator output ({reason}); "
+            f"retrying {_validation_attempt + 1}/{_max_validation_attempts}"
+        )
+        return evaluate_step_scores_with_llm(
+            game_history, state, final_score, success,
+            llm_model=llm_model, temperature=temperature, max_tokens=max_tokens,
+            _validation_attempt=_validation_attempt + 1,
+            _max_validation_attempts=_max_validation_attempts,
+        )
 
     trajectory_text = ""
     for i, entry in enumerate(game_history):
@@ -302,6 +321,12 @@ JSON FORMAT:
 
 Provide complete JSON response:"""
 
+    if _validation_attempt > 1:
+        user_prompt += f"""
+
+RETRY REQUIREMENT: The previous response was invalid. Return exactly {len(game_history)}
+step_analysis objects, one for every step index from 0 through {len(game_history) - 1}."""
+
     response_format = {
                 "type": "json_schema",
                 "json_schema": {
@@ -347,8 +372,7 @@ Provide complete JSON response:"""
                 )
     except Exception as e:
         print(f"[Error] LLM call failed: {e}")
-        print("[Warning] Falling back to reward-based scoring")
-        return _fallback_step_scores(game_history, f"llm_call_failed:{type(e).__name__}")
+        return _retry_reflective_evaluation(f"llm_call_failed:{type(e).__name__}")
 
     if response and hasattr(response, 'choices') and response.choices:
         scores_text = response.choices[0].message.content.strip()
@@ -363,8 +387,7 @@ Provide complete JSON response:"""
         except json.JSONDecodeError as e:
             print(f"[Warning] JSON decode error: {e}")
             print(f"[Warning] Problematic JSON text (first 500 chars): {scores_text[:500]}")
-            print(f"[Warning] Falling back to reward-based scoring")
-            return _fallback_step_scores(game_history, "json_decode_failed")
+            return _retry_reflective_evaluation("json_decode_failed")
 
         if isinstance(response_data, dict):
             if 'step_analysis' in response_data:
@@ -373,7 +396,7 @@ Provide complete JSON response:"""
                 analysis_dict = {}
                 for analysis in step_analyses:
                     if not isinstance(analysis, dict):
-                        return _fallback_step_scores(game_history, "malformed_step_analysis_item")
+                        return _retry_reflective_evaluation("malformed_step_analysis_item")
                     step_num = analysis.get('step', -1)
                     if step_num >= 0:
                         analysis_dict[step_num] = analysis
@@ -405,9 +428,8 @@ Provide complete JSON response:"""
 
                 if missing_steps:
                     print(f"[Warning] LLM missed analyzing steps: {missing_steps}")
-                    print(f"[Info] Filled missing steps with score 0")
-                    return _fallback_step_scores(
-                        game_history, "incomplete_step_coverage", len(game_history) - len(missing_steps)
+                    return _retry_reflective_evaluation(
+                        f"incomplete_step_coverage:{len(game_history) - len(missing_steps)}/{len(game_history)}"
                     )
 
                 if 'overall_assessment' in response_data:
@@ -415,13 +437,13 @@ Provide complete JSON response:"""
                     print("=" * 50)
             else:
                 print(f"[Warning] No step_analysis found in JSON format: {response_data}")
-                return _fallback_step_scores(game_history, "missing_step_analysis")
+                return _retry_reflective_evaluation("missing_step_analysis")
         elif isinstance(response_data, list):
             print("[Warning] Legacy list response is not accepted for reflective scoring")
-            return _fallback_step_scores(game_history, "unexpected_json_format")
+            return _retry_reflective_evaluation("unexpected_json_format")
         else:
             print(f"[Warning] Unexpected JSON format: {response_data}")
-            return _fallback_step_scores(game_history, "unexpected_json_format")
+            return _retry_reflective_evaluation("unexpected_json_format")
 
 
         return scores, reasonings, {
@@ -431,7 +453,7 @@ Provide complete JSON response:"""
         }
     else:
         print("[Warning] No valid response from LLM for step scoring")
-        return _fallback_step_scores(game_history, "invalid_llm_response")
+        return _retry_reflective_evaluation("invalid_llm_response")
 
 def generate_history_summary(game_history, current_state=None, llm_model="gpt-5o", temperature=0.8, max_tokens=1000, current_inventory=None):
     """
