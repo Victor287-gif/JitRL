@@ -388,6 +388,16 @@ Analyze exactly {expected_count} actions: steps {batch_start} through {batch_end
 Use the complete trajectory above to judge long-term consequences.
 Do not return any step outside this range.
 
+HARD OUTPUT CONTRACT:
+1. Return EXACTLY {expected_count} step_analysis objects - no fewer and no more.
+2. Include every integer step from {batch_start} through {batch_end - 1} exactly once, in ascending order. Do not skip, duplicate, or add a step.
+3. score must be an unquoted JSON number from -10 through 10.
+   Valid score examples: -10, 0, 3.5, 10
+   Invalid score examples: "-1", null, true, false, NaN, Infinity, or any value below -10 or above 10.
+4. overall_assessment is REQUIRED and must be a JSON string.
+   Never omit overall_assessment and never return null, an object, or an array for it.
+5. Return one valid JSON object only. Do not wrap it in Markdown or add text outside the JSON.
+
 JSON FORMAT:
 {{
   "step_analysis": [
@@ -407,7 +417,13 @@ Return exactly {expected_count} step_analysis objects covering every integer ste
                 user_prompt += f"""
 
 RETRY REQUIREMENT: The previous response for steps {batch_start} through {batch_end - 1} was invalid because {previous_reason}.
-Correct that error and again return exactly {expected_count} objects for this same range only."""
+Correct that error and again return exactly {expected_count} objects for this same range only.
+
+CHECK EVERY RULE AGAIN BEFORE SUBMITTING:
+- Exactly {expected_count} unique step_analysis objects are present.
+- Every score is an unquoted JSON number in the inclusive range [-10, 10].
+- overall_assessment is present and is a JSON string.
+- The response is one valid JSON object with no extra text."""
 
             try:
                 response = chat_completion_with_retries(

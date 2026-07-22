@@ -49,6 +49,44 @@ def evaluator_range_response(start, end):
 
 
 class ReflectiveEvaluatorTests(unittest.TestCase):
+    def test_prompt_repeats_hard_contract_on_initial_request_and_retry(self):
+        history = make_history(15)
+        incomplete = evaluator_range_response(0, 14)
+        complete = evaluator_range_response(0, 15)
+
+        with patch.object(
+            utils, "chat_completion_with_retries", side_effect=[incomplete, complete]
+        ) as completion:
+            utils.evaluate_step_scores_with_llm(
+                history, "final-state", 5, False, llm_model="qwen3-32b", max_tokens=12000
+            )
+
+        self.assertEqual(completion.call_count, 2)
+        for call in completion.call_args_list:
+            prompt = call.kwargs["prompt"]
+            self.assertIn("HARD OUTPUT CONTRACT", prompt)
+            self.assertIn(
+                "Return EXACTLY 15 step_analysis objects - no fewer and no more.",
+                prompt,
+            )
+            self.assertIn(
+                "score must be an unquoted JSON number from -10 through 10",
+                prompt,
+            )
+            self.assertIn("Valid score examples: -10, 0, 3.5, 10", prompt)
+            self.assertIn(
+                "overall_assessment is REQUIRED and must be a JSON string",
+                prompt,
+            )
+            self.assertIn(
+                "Never omit overall_assessment and never return null, an object, or an array",
+                prompt,
+            )
+
+        retry_prompt = completion.call_args_list[1].kwargs["prompt"]
+        self.assertIn("incomplete_batch_coverage:14/15", retry_prompt)
+        self.assertIn("CHECK EVERY RULE AGAIN BEFORE SUBMITTING", retry_prompt)
+
 
     def test_sixty_steps_use_four_batches_with_full_trajectory_context(self):
         history = make_history(60)
