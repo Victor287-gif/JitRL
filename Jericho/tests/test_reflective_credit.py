@@ -27,7 +27,138 @@ def evaluator_response(step_analyses):
     return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
 
+
+def make_history(size):
+    return [
+        {"state": f"state-{i}", "action": f"action-{i}", "reward": i % 3}
+        for i in range(size)
+    ]
+
+def evaluator_range_response(start, end):
+    return evaluator_response(
+        [
+            {
+                "step": i,
+                "action": f"action-{i}",
+                "detailed_reasoning": f"Full-trajectory consequence analysis for step {i}.",
+                "score": i % 7,
+            }
+            for i in range(start, end)
+        ]
+    )
+
+
 class ReflectiveEvaluatorTests(unittest.TestCase):
+
+    def test_sixty_steps_use_four_batches_with_full_trajectory_context(self):
+        history = make_history(60)
+        responses = [
+            evaluator_range_response(0, 15),
+            evaluator_range_response(15, 30),
+            evaluator_range_response(30, 45),
+            evaluator_range_response(45, 60),
+        ]
+
+        with patch.object(
+            utils, "chat_completion_with_retries", side_effect=responses
+        ) as completion:
+            scores, reasonings, diagnostic = utils.evaluate_step_scores_with_llm(
+                history, "final-state", 26, True, llm_model="qwen3-32b", max_tokens=12000
+            )
+
+        self.assertEqual(scores, [i % 7 for i in range(60)])
+        self.assertEqual(len(reasonings), 60)
+        self.assertEqual(diagnostic, {
+            "source": "llm_reflective",
+            "valid_steps": 60,
+            "fallback_reason": None,
+        })
+        self.assertEqual(completion.call_count, 4)
+        expected_ranges = [(0, 14), (15, 29), (30, 44), (45, 59)]
+        for call, (start, end) in zip(completion.call_args_list, expected_ranges):
+            prompt = call.kwargs["prompt"]
+            self.assertIn("Step 0:", prompt)
+            self.assertIn("Step 59:", prompt)
+            self.assertIn("Step: 60:", prompt)
+            self.assertIn(f"steps {start} through {end}", prompt)
+
+    def test_incomplete_batch_retries_only_that_batch(self):
+        history = make_history(60)
+        responses = [
+            evaluator_range_response(0, 15),
+            evaluator_range_response(15, 29),
+            evaluator_range_response(15, 30),
+            evaluator_range_response(30, 45),
+            evaluator_range_response(45, 60),
+        ]
+
+        with patch.object(
+            utils, "chat_completion_with_retries", side_effect=responses
+        ) as completion:
+            scores, _, diagnostic = utils.evaluate_step_scores_with_llm(
+                history, "final-state", 26, True, llm_model="qwen3-32b", max_tokens=12000
+            )
+
+        self.assertEqual(scores, [i % 7 for i in range(60)])
+        self.assertEqual(diagnostic["valid_steps"], 60)
+        self.assertEqual(completion.call_count, 5)
+        retry_prompt = completion.call_args_list[2].kwargs["prompt"]
+        self.assertIn("steps 15 through 29", retry_prompt)
+        self.assertIn("incomplete_batch_coverage:14/15", retry_prompt)
+
+    def test_out_of_batch_and_duplicate_steps_retry_current_batch(self):
+        history = make_history(15)
+        out_of_batch = evaluator_range_response(1, 16)
+        duplicate_items = [
+            {
+                "step": i,
+                "action": f"action-{i}",
+                "detailed_reasoning": "reason",
+                "score": 1,
+            }
+            for i in range(14)
+        ]
+        duplicate_items.append(dict(duplicate_items[-1]))
+
+        with patch.object(
+            utils,
+            "chat_completion_with_retries",
+            side_effect=[out_of_batch, evaluator_response(duplicate_items), evaluator_range_response(0, 15)],
+        ) as completion:
+            scores, _, diagnostic = utils.evaluate_step_scores_with_llm(
+                history, "final-state", 5, False, llm_model="qwen3-32b", max_tokens=12000
+            )
+
+        self.assertEqual(scores, [i % 7 for i in range(15)])
+        self.assertEqual(diagnostic["source"], "llm_reflective")
+        self.assertEqual(completion.call_count, 3)
+        self.assertIn("step_out_of_batch", completion.call_args_list[1].kwargs["prompt"])
+        self.assertIn("duplicate_step", completion.call_args_list[2].kwargs["prompt"])
+
+    def test_batch_fails_closed_after_three_incomplete_responses(self):
+        history = make_history(30)
+        responses = [
+            evaluator_range_response(0, 15),
+            evaluator_range_response(15, 29),
+            evaluator_range_response(15, 29),
+            evaluator_range_response(15, 29),
+        ]
+
+        with patch.object(
+            utils, "chat_completion_with_retries", side_effect=responses
+        ) as completion:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "reflective_evaluator_batch_15_29_failed_after_3_attempts:"
+                "incomplete_batch_coverage:14/15",
+            ):
+                utils.evaluate_step_scores_with_llm(
+                    history, "final-state", 5, False, llm_model="qwen3-32b", max_tokens=12000
+                )
+
+        self.assertEqual(completion.call_count, 4)
+
+
     def test_success_uses_configured_token_limit_and_reports_reflective_source(self):
         history = [
             {"state": "lobby", "action": "west", "reward": 0},

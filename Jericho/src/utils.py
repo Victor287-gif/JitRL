@@ -242,218 +242,232 @@ def evaluate_step_scores_with_llm(
     game_history, state, final_score, success, llm_model="google/gemini-2.5-flash",
     temperature=0.8, max_tokens=12000, _validation_attempt=1, _max_validation_attempts=3
 ):
-    """
-    Use LLM to assign scores for each step in the trajectory.
-
-    Args:
-        game_history: List of game history records
-        final_score: Final score
-        success: Whether successful
-        llm_model: LLM model to use
-        temperature: LLM temperature parameter
-        max_tokens: Maximum output tokens for the evaluator response
-
-    Returns:
-        tuple: Step scores, step reasonings, and evaluator diagnostics
-    """
+    """Assign strict reflective scores in 15-step batches over the full trajectory."""
     if not game_history:
         return _fallback_step_scores(game_history, "empty_game_history")
 
-    def _retry_reflective_evaluation(reason):
-        if _validation_attempt >= _max_validation_attempts:
-            raise RuntimeError(
-                f"reflective_evaluator_failed_after_{_max_validation_attempts}_attempts:{reason}"
-            )
-        print(
-            f"[Warning] Invalid reflective evaluator output ({reason}); "
-            f"retrying {_validation_attempt + 1}/{_max_validation_attempts}"
-        )
-        return evaluate_step_scores_with_llm(
-            game_history, state, final_score, success,
-            llm_model=llm_model, temperature=temperature, max_tokens=max_tokens,
-            _validation_attempt=_validation_attempt + 1,
-            _max_validation_attempts=_max_validation_attempts,
-        )
-
-    trajectory_text = ""
+    trajectory_parts = []
     for i, entry in enumerate(game_history):
-        trajectory_text += f"Step {i}:\n"
-        trajectory_text += f"State: {entry.get('state', '')}\n"
-        if entry.get('action'):
-            trajectory_text += f"Action: {entry.get('action')}\n"
-        score = entry.get('score', 0)
-        reward = entry.get('reward', 0)
-        trajectory_text += f"Reward: {reward}\n"
-        trajectory_text += "\n"
-    trajectory_text += f"Step: {len(game_history)}:\nState: {state}\n"
+        trajectory_parts.append(f"Step {i}:")
+        trajectory_parts.append(f"State: {entry.get('state', '')}")
+        if entry.get("action"):
+            trajectory_parts.append(f"Action: {entry.get('action')}")
+        trajectory_parts.append(f"Reward: {entry.get('reward', 0)}")
+        trajectory_parts.append("")
+    trajectory_parts.append(f"Step: {len(game_history)}:")
+    trajectory_parts.append(f"State: {state}")
+    trajectory_text = "\n".join(trajectory_parts)
+
     sys_prompt = """You are scoring game actions to build training data for future gameplay.
 
-PURPOSE: Rate each action based on its overall impact - positive scores for actions worth repeating, negative for actions to avoid.
+PURPOSE: Rate each requested action based on its overall impact - positive scores for actions worth repeating, negative for actions to avoid.
 
 SCORING RULES:
 - Positive: Action led to progress or useful discoveries
 - Negative: Action wasted time, caused loops, or had no benefit
 - Magnitude: Match the game's typical reward scale (calibrate based on rewards shown in trajectory)
-- Evaluation: Judge by full consequence chain, not just immediate result
+- Evaluation: Judge by the full consequence chain, not just immediate result
 
-ANALYSIS: For each action, explain what happened and why future players should repeat or avoid it.
+ANALYSIS: Use the complete trajectory as context, but return analysis only for the requested step range.
 """
 
-    user_prompt = f"""Score each action in this game session.
+    def response_format_for_batch(expected_count):
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "step_analysis_scores",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "step_analysis": {
+                            "type": "array",
+                            "minItems": expected_count,
+                            "maxItems": expected_count,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "step": {"type": "integer"},
+                                    "action": {"type": "string"},
+                                    "detailed_reasoning": {"type": "string"},
+                                    "score": {
+                                        "type": "number",
+                                        "minimum": -10,
+                                        "maximum": 10,
+                                    },
+                                },
+                                "required": [
+                                    "step", "action", "detailed_reasoning", "score"
+                                ],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "overall_assessment": {"type": "string"},
+                    },
+                    "required": ["step_analysis", "overall_assessment"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def parse_batch_response(response, batch_start, batch_end):
+        if not response or not hasattr(response, "choices") or not response.choices:
+            return None, "invalid_llm_response"
+
+        scores_text = response.choices[0].message.content.strip()
+        fence = chr(96) * 3
+        if scores_text.startswith(fence + "json"):
+            scores_text = scores_text.replace(fence + "json", "").replace(fence, "").strip()
+        elif scores_text.startswith(fence):
+            scores_text = scores_text.replace(fence, "").strip()
+
+        try:
+            response_data = json.loads(scores_text)
+        except json.JSONDecodeError:
+            return None, "json_decode_failed"
+
+        if not isinstance(response_data, dict):
+            return None, "unexpected_json_format"
+        analyses = response_data.get("step_analysis")
+        if not isinstance(analyses, list):
+            return None, "missing_step_analysis"
+        if not isinstance(response_data.get("overall_assessment"), str):
+            return None, "invalid_overall_assessment"
+        if any(not isinstance(item, dict) for item in analyses):
+            return None, "malformed_step_analysis_item"
+
+        steps = []
+        for item in analyses:
+            step = item.get("step")
+            if type(step) is not int:
+                return None, "invalid_step_type"
+            steps.append(step)
+            if not isinstance(item.get("action"), str):
+                return None, "invalid_action"
+            if not isinstance(item.get("detailed_reasoning"), str):
+                return None, "invalid_detailed_reasoning"
+            score = item.get("score")
+            if isinstance(score, bool) or not isinstance(score, (int, float)):
+                return None, "invalid_score"
+            if score < -10 or score > 10:
+                return None, "score_out_of_range"
+
+        if any(step < batch_start or step >= batch_end for step in steps):
+            return None, "step_out_of_batch"
+        if len(set(steps)) != len(steps):
+            return None, "duplicate_step"
+
+        expected_steps = set(range(batch_start, batch_end))
+        valid_steps = len(set(steps) & expected_steps)
+        if set(steps) != expected_steps:
+            return (
+                None,
+                f"incomplete_batch_coverage:{valid_steps}/{batch_end - batch_start}",
+            )
+
+        return {item["step"]: item for item in analyses}, None
+
+    all_analyses = {}
+    batch_size = 15
+    for batch_start in range(0, len(game_history), batch_size):
+        batch_end = min(batch_start + batch_size, len(game_history))
+        expected_count = batch_end - batch_start
+        previous_reason = None
+        batch_analyses = None
+
+        for attempt in range(_validation_attempt, _max_validation_attempts + 1):
+            user_prompt = f"""Score the requested actions in this game session.
 
 Final Result: {"SUCCESS" if success else "FAILURE"}, Final Score: {final_score}
 
-Trajectory:
+Complete Trajectory:
 {trajectory_text}
+
+OUTPUT SCOPE:
+Analyze exactly {expected_count} actions: steps {batch_start} through {batch_end - 1}.
+Use the complete trajectory above to judge long-term consequences.
+Do not return any step outside this range.
 
 JSON FORMAT:
 {{
   "step_analysis": [
     {{
-      "step": 0,
+      "step": {batch_start},
       "action": "exact action taken",
       "detailed_reasoning": "What happened after this action and its consequences? Why should this be repeated or avoided? (80+ words)",
-      "score": 5,
-}}
+      "score": 5
+    }}
   ],
-  "overall_assessment": "Key lessons: what worked and what didn't"
+  "overall_assessment": "Lessons relevant to this requested range"
 }}
 
-Provide complete JSON response:"""
+Return exactly {expected_count} step_analysis objects covering every integer step from {batch_start} through {batch_end - 1} once."""
 
-    if _validation_attempt > 1:
-        user_prompt += f"""
+            if previous_reason is not None:
+                user_prompt += f"""
 
-RETRY REQUIREMENT: The previous response was invalid. Return exactly {len(game_history)}
-step_analysis objects, one for every step index from 0 through {len(game_history) - 1}."""
+RETRY REQUIREMENT: The previous response for steps {batch_start} through {batch_end - 1} was invalid because {previous_reason}.
+Correct that error and again return exactly {expected_count} objects for this same range only."""
 
-    response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "step_analysis_scores",
-                    "strict": True,
-                    "schema": {
-                        "type": "object",
-                        "properties": {
-                            "step_analysis": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "step": {"type": "integer"},
-                                        "action": {"type": "string"},
-                                        "detailed_reasoning": {"type": "string"},
-                                        "score": {
-                                            "type": "number",
-                                            "minimum": -10,
-                                            "maximum": 10
-                                        },
-                                    },
-                                    "required": ["step", "action", "detailed_reasoning", "score"],
-                                    "additionalProperties": False
-                                }
-                            },
-                            "overall_assessment": {"type": "string"}
-                        },
-                        "required": ["step_analysis", "overall_assessment"],
-                        "additionalProperties": False
-                    }
-                }
-            }
-
-    try:
-        response = chat_completion_with_retries(
+            try:
+                response = chat_completion_with_retries(
                     model=llm_model,
                     sys_prompt=sys_prompt,
                     prompt=user_prompt,
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    response_format=response_format
+                    response_format=response_format_for_batch(expected_count),
                 )
-    except Exception as e:
-        print(f"[Error] LLM call failed: {e}")
-        return _retry_reflective_evaluation(f"llm_call_failed:{type(e).__name__}")
+                batch_analyses, reason = parse_batch_response(
+                    response, batch_start, batch_end
+                )
+            except Exception as exc:
+                batch_analyses = None
+                reason = f"llm_call_failed:{type(exc).__name__}"
 
-    if response and hasattr(response, 'choices') and response.choices:
-        scores_text = response.choices[0].message.content.strip()
+            if batch_analyses is not None:
+                break
 
-        if scores_text.startswith('```json'):
-            scores_text = scores_text.replace('```json', '').replace('```', '').strip()
-        elif scores_text.startswith('```'):
-            scores_text = scores_text.replace('```', '').strip()
+            previous_reason = reason
+            if attempt < _max_validation_attempts:
+                print(
+                    f"[Warning] Invalid reflective evaluator batch "
+                    f"{batch_start}-{batch_end - 1} ({reason}); "
+                    f"retrying {attempt + 1}/{_max_validation_attempts}"
+                )
 
-        try:
-            response_data = json.loads(scores_text)
-        except json.JSONDecodeError as e:
-            print(f"[Warning] JSON decode error: {e}")
-            print(f"[Warning] Problematic JSON text (first 500 chars): {scores_text[:500]}")
-            return _retry_reflective_evaluation("json_decode_failed")
+        if batch_analyses is None:
+            raise RuntimeError(
+                f"reflective_evaluator_batch_{batch_start}_{batch_end - 1}"
+                f"_failed_after_{_max_validation_attempts}_attempts:{previous_reason}"
+            )
+        all_analyses.update(batch_analyses)
 
-        if isinstance(response_data, dict):
-            if 'step_analysis' in response_data:
-                step_analyses = response_data['step_analysis']
+    expected_all_steps = set(range(len(game_history)))
+    if set(all_analyses) != expected_all_steps:
+        valid_steps = len(set(all_analyses) & expected_all_steps)
+        raise RuntimeError(
+            f"reflective_evaluator_global_coverage_failed:"
+            f"{valid_steps}/{len(game_history)}"
+        )
 
-                analysis_dict = {}
-                for analysis in step_analyses:
-                    if not isinstance(analysis, dict):
-                        return _retry_reflective_evaluation("malformed_step_analysis_item")
-                    step_num = analysis.get('step', -1)
-                    if step_num >= 0:
-                        analysis_dict[step_num] = analysis
+    scores = []
+    reasonings = []
+    print("\n=== LLM Step Analysis ===")
+    for step in range(len(game_history)):
+        analysis = all_analyses[step]
+        scores.append(analysis["score"])
+        reasonings.append(analysis["detailed_reasoning"])
+        print(f"Step {step}: {analysis['action']}")
+        print(f"  Reasoning: {analysis['detailed_reasoning']}")
+        print(f"  Score: {analysis['score']}")
+        print()
 
-                scores = []
-                reasonings = []
-                missing_steps = []
-
-                print("\n=== LLM Step Analysis ===")
-                for i in range(len(game_history)):
-                    if i in analysis_dict:
-                        analysis = analysis_dict[i]
-                        step_score = analysis.get('score', 0)
-                        reasoning = analysis.get('detailed_reasoning', 'No reasoning')
-                        scores.append(step_score)
-                        reasonings.append(reasoning)
-                        print(f"Step {i}: {analysis.get('action', 'Unknown')}")
-                        print(f"  Reasoning: {reasoning}")
-                        print(f"  Score: {step_score}")
-                        print()
-                    else:
-                        scores.append(0)
-                        reasonings.append('Missing from LLM analysis - filled with score 0')
-                        missing_steps.append(i)
-                        print(f"Step {i}: [MISSING FROM LLM ANALYSIS - FILLED WITH 0]")
-                        print(f"  Action: {game_history[i].get('action', 'Unknown')}")
-                        print(f"  Score: 0 (auto-filled)")
-                        print()
-
-                if missing_steps:
-                    print(f"[Warning] LLM missed analyzing steps: {missing_steps}")
-                    return _retry_reflective_evaluation(
-                        f"incomplete_step_coverage:{len(game_history) - len(missing_steps)}/{len(game_history)}"
-                    )
-
-                if 'overall_assessment' in response_data:
-                    print(f"Overall Assessment: {response_data['overall_assessment']}")
-                    print("=" * 50)
-            else:
-                print(f"[Warning] No step_analysis found in JSON format: {response_data}")
-                return _retry_reflective_evaluation("missing_step_analysis")
-        elif isinstance(response_data, list):
-            print("[Warning] Legacy list response is not accepted for reflective scoring")
-            return _retry_reflective_evaluation("unexpected_json_format")
-        else:
-            print(f"[Warning] Unexpected JSON format: {response_data}")
-            return _retry_reflective_evaluation("unexpected_json_format")
-
-
-        return scores, reasonings, {
-            "source": "llm_reflective",
-            "valid_steps": len(scores),
-            "fallback_reason": None,
-        }
-    else:
-        print("[Warning] No valid response from LLM for step scoring")
-        return _retry_reflective_evaluation("invalid_llm_response")
+    return scores, reasonings, {
+        "source": "llm_reflective",
+        "valid_steps": len(scores),
+        "fallback_reason": None,
+    }
 
 def generate_history_summary(game_history, current_state=None, llm_model="gpt-5o", temperature=0.8, max_tokens=1000, current_inventory=None):
     """
