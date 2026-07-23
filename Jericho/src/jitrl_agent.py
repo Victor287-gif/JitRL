@@ -721,6 +721,7 @@ KEY RULES:
             response_format=response_format
         )
 
+        options_with_logits = {}
         if res_obj and hasattr(res_obj, 'choices') and res_obj.choices and res_obj.choices[0].message:
             full_response = res_obj.choices[0].message.content
 
@@ -840,13 +841,42 @@ KEY RULES:
         else:
             full_response = ""
             action_text = "look" # Default action
-        updated_options_with_logits = self.update_scores(state_node, options_with_logits, k=self.args.retrieval_top_k, r=self.args.retrieval_threshold, memory_text=memory_text, info=info)
+        base_action = action_text
+        updated_options_with_logits, retrieved = self.update_scores(
+            state_node,
+            options_with_logits,
+            k=self.args.retrieval_top_k,
+            r=self.args.retrieval_threshold,
+            memory_text=memory_text,
+            info=info,
+            return_retrieval=True,
+        )
+        memory_action = base_action
         if updated_options_with_logits.items():
-            best_corrected_option = max(updated_options_with_logits.items(), key=lambda x: x[1].get('corrected_logprob', float('-inf')))
-            best_option_num, best_option_data = best_corrected_option
-            action_text = best_option_data['action']
+            best_corrected_option = max(
+                updated_options_with_logits.items(),
+                key=lambda x: x[1].get('corrected_logprob', float('-inf')),
+            )
+            _, best_option_data = best_corrected_option
+            memory_action = best_option_data['action']
+
+        action_text, utility_diagnostic = self._arbitrate_memory_action(
+            base_action, memory_action, retrieved
+        )
+        decision_diagnostic = {
+            'base_action': base_action,
+            'memory_action': memory_action,
+            'executed_action': action_text,
+            'score_before_action': info.get('score') if isinstance(info, dict) else None,
+        }
+        decision_diagnostic.update(utility_diagnostic)
         # self.add_to_memory(state_node.state, full_response)
-        self._add_to_game_history(state_node.state, action_text, full_response)
+        self._add_to_game_history(
+            state_node.state,
+            action_text,
+            full_response,
+            decision_diagnostic=decision_diagnostic,
+        )
 
         return action_text.strip(), full_response
 
@@ -892,14 +922,20 @@ KEY RULES:
 
         return options, selected_action
 
-    def _add_to_game_history(self, state, action, full_response, reward=None, score=None):
-        self.game_history.append({
+    def _add_to_game_history(
+        self, state, action, full_response, reward=None, score=None,
+        decision_diagnostic=None,
+    ):
+        entry = {
             "state": state,
             "action": action,
             "full_response": full_response,
             "reward": reward,
             "score": score
-        })
+        }
+        if isinstance(decision_diagnostic, dict):
+            entry.update(decision_diagnostic)
+        self.game_history.append(entry)
 
     def update_game_history_reward(self, reward, score):
         """Update the last entry in game history with reward and score"""
