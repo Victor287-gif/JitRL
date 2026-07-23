@@ -240,7 +240,10 @@ class JitRLAgent:
 
         return exploration_prob
 
-    def update_scores(self, state_node, options_with_logits, k, r, memory_text, info=None):
+    def update_scores(
+        self, state_node, options_with_logits, k, r, memory_text,
+        info=None, return_retrieval=False,
+    ):
         nearest_trajectories = self.cross_mem.retrieve_similar(
                 game_history=self.game_history,
                 current_state=state_node.state,
@@ -249,9 +252,12 @@ class JitRLAgent:
                 r=r,
                 info=info
             )
+
+        def finish(updated):
+            return (updated, nearest_trajectories) if return_retrieval else updated
             
         if not nearest_trajectories:
-            return {}
+            return finish({})
             
         # Add actions from nearest_trajectories to options_with_logits
         if not options_with_logits:
@@ -440,7 +446,7 @@ class JitRLAgent:
                     updated_options[option_num]['corrected_logprob'] = option_data.get('logprob', 0)
                     updated_options[option_num]['normalized_advantage'] = 0
             print("="*50)
-            return updated_options
+            return finish(updated_options)
         else:
             # If no advantage value data, return original options_with_logits
             if options_with_logits:
@@ -449,9 +455,9 @@ class JitRLAgent:
                     updated_options[option_num] = option_data.copy()
                     updated_options[option_num]['corrected_logprob'] = option_data.get('logprob', 0)
                     updated_options[option_num]['normalized_advantage'] = 0
-                return updated_options
+                return finish(updated_options)
             else:
-                return {}
+                return finish({})
 
 
     def get_prompts(self, state_node, info=None):
