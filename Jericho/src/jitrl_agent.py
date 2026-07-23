@@ -5,6 +5,7 @@ import time
 from .openai_helpers import chat_completion_with_retries
 from .cross_episode_memory import CrossEpisodeMemory
 from .utils import generate_trajectory_summary, generate_history_summary
+from .intervention_utility import estimate_intervention_utility
 
 
 def normalize_action_option(action):
@@ -29,6 +30,10 @@ class JitRLAgent:
         self.policy_beta = getattr(self.args, 'policy_beta', 1.0)
         self.confidence_advantage = getattr(self.args, 'confidence_advantage', False)
         self.confidence_prior_strength = getattr(self.args, 'confidence_prior_strength', 1.0)
+        self.intervention_utility_gate = getattr(self.args, 'intervention_utility_gate', False)
+        self.utility_kappa = getattr(self.args, 'utility_kappa', 1.0)
+        self.utility_prior_variance = getattr(self.args, 'utility_prior_variance', 25.0)
+        self.utility_z = getattr(self.args, 'utility_z', 1.0)
 
         # Cross-episode memory
         if self.enable_cross_mem:
@@ -239,6 +244,36 @@ class JitRLAgent:
               f"confidence={max_confidence:.2f} -> exploration_prob={exploration_prob:.3f}")
 
         return exploration_prob
+
+    def _arbitrate_memory_action(self, base_action, memory_action, retrieved):
+        if base_action == memory_action:
+            return memory_action, {
+                'gate_decision': 'no_disagreement',
+                'memory_intervened': False,
+            }
+        if not self.intervention_utility_gate:
+            return memory_action, {
+                'gate_decision': 'gate_disabled',
+                'memory_intervened': True,
+            }
+
+        diagnostic = estimate_intervention_utility(
+            retrieved,
+            base_action,
+            memory_action,
+            step_count=len(self.game_history),
+            retrieval_threshold=self.args.retrieval_threshold,
+            kappa=self.utility_kappa,
+            prior_variance=self.utility_prior_variance,
+            z_value=self.utility_z,
+        )
+        diagnostic['memory_intervened'] = True
+        selected = (
+            base_action
+            if diagnostic['gate_decision'] == 'reject_memory'
+            else memory_action
+        )
+        return selected, diagnostic
 
     def update_scores(
         self, state_node, options_with_logits, k, r, memory_text,
