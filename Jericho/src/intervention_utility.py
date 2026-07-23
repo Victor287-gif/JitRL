@@ -29,7 +29,11 @@ def _extract_action_samples(rows, action, threshold):
 
         step = record.get("step", {})
         episode = record.get("episode_number")
-        score = step.get("score") if isinstance(step, dict) else None
+        score = (
+            step.get("score_before_action", step.get("score"))
+            if isinstance(step, dict)
+            else None
+        )
         final_score = record.get("episode_final_score")
         similarity = record.get("similarity", tuple_similarity)
         if episode is None or not all(
