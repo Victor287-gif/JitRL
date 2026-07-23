@@ -42,6 +42,10 @@ def parse_args():
     parser.add_argument('--paper_eval_runs', type=int, default=None, help='Optional episode override for paper-configured pilot runs.')
     parser.add_argument('--confidence_advantage', action=argparse.BooleanOptionalAction, default=False, help='Shrink known-action advantages according to retrieved support.')
     parser.add_argument('--confidence_prior_strength', type=float, default=1.0, help='Zero-centered prior strength for confidence advantage shrinkage.')
+    parser.add_argument('--intervention_utility_gate', action=argparse.BooleanOptionalAction, default=False, help='Gate M1 action overrides using estimated intervention utility.')
+    parser.add_argument('--utility_kappa', type=float, default=1.0, help='Prior strength for shrinking intervention utility toward zero.')
+    parser.add_argument('--utility_prior_variance', type=float, default=25.0, help='Prior variance used by the intervention utility uncertainty estimate.')
+    parser.add_argument('--utility_z', type=float, default=1.0, help='Interval multiplier for intervention utility decisions.')
     parser.add_argument('--evol_temperature', default=0.8, type=float, help="Temperature for the evolutionary's LLM.")
 
     # Memory agent parameters
