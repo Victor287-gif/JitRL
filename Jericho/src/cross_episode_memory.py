@@ -629,6 +629,31 @@ class CrossEpisodeMemory:
                 'llm_reasoning': step_reasonings[i] if i < len(step_reasonings) else 'No reasoning available',
                 'step_score_source': evaluator_diagnostic['source']
             }
+            diagnostic_fields = (
+                'base_action', 'memory_action', 'executed_action',
+                'memory_intervened', 'gate_decision', 'utility_raw',
+                'utility_mean', 'utility_se', 'utility_lcb', 'utility_ucb',
+                'matched_base_episodes', 'matched_memory_episodes',
+                'base_score', 'memory_corrected_score', 'score_before_action',
+                'memory_action_was_injected',
+                'memory_action_base_logit', 'memory_action_normalized_prob',
+                'memory_action_won_due_to_zero_logit',
+            )
+            history_entry = game_history[i]
+            for field in diagnostic_fields:
+                if field in history_entry:
+                    step[field] = history_entry[field]
+
+            step['environment_final_score'] = final_score
+            score_before = history_entry.get(
+                'score_before_action', history_entry.get('score')
+            )
+            step['environment_future_gain'] = (
+                final_score - score_before
+                if isinstance(score_before, (int, float))
+                and not isinstance(score_before, bool)
+                else None
+            )
             episode['steps'].append(step)
 
         if not success and episode['steps']:

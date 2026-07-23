@@ -275,6 +275,55 @@ class JitRLAgent:
         )
         return selected, diagnostic
 
+    def _build_decision_diagnostic(
+        self, base_action, memory_action, executed_action, updated_options,
+        info, utility_diagnostic,
+    ):
+        option_rows = [
+            row for row in (updated_options or {}).values()
+            if isinstance(row, dict)
+        ]
+
+        def find_action(action):
+            return next(
+                (row for row in option_rows if row.get('action') == action),
+                {},
+            )
+
+        base_data = find_action(base_action)
+        memory_data = find_action(memory_action)
+        memory_was_injected = bool(
+            memory_data.get('memory_action_was_injected', False)
+        )
+        memory_base_logit = memory_data.get('base_logit')
+        original_negative = any(
+            not row.get('memory_action_was_injected', False)
+            and isinstance(row.get('base_logit'), (int, float))
+            and row.get('base_logit') < 0
+            for row in option_rows
+        )
+        diagnostic = {
+            'base_action': base_action,
+            'memory_action': memory_action,
+            'executed_action': executed_action,
+            'base_score': base_data.get('base_logit'),
+            'memory_corrected_score': memory_data.get('corrected_logprob'),
+            'score_before_action': info.get('score') if isinstance(info, dict) else None,
+            'memory_action_was_injected': memory_was_injected,
+            'memory_action_base_logit': memory_base_logit,
+            'memory_action_normalized_prob': memory_data.get('normalized_prob'),
+            'memory_action_won_due_to_zero_logit': (
+                memory_action != base_action
+                and executed_action == memory_action
+                and memory_was_injected
+                and memory_base_logit == 0
+                and original_negative
+            ),
+        }
+        if isinstance(utility_diagnostic, dict):
+            diagnostic.update(utility_diagnostic)
+        return diagnostic
+
     def update_scores(
         self, state_node, options_with_logits, k, r, memory_text,
         info=None, return_retrieval=False,
@@ -469,6 +518,8 @@ class JitRLAgent:
                         'normalized_prob': option_data.get('normalized_prob', 0),
                         'memory_support': memory_supports.get(action, 0),
                         'confidence_weight': confidence_weights.get(action, 1.0),
+                        'base_logit': base_logit,
+                        'memory_action_was_injected': action not in existing_actions,
                     }
                     
                     print(f"  Action: {action}")
@@ -863,13 +914,14 @@ KEY RULES:
         action_text, utility_diagnostic = self._arbitrate_memory_action(
             base_action, memory_action, retrieved
         )
-        decision_diagnostic = {
-            'base_action': base_action,
-            'memory_action': memory_action,
-            'executed_action': action_text,
-            'score_before_action': info.get('score') if isinstance(info, dict) else None,
-        }
-        decision_diagnostic.update(utility_diagnostic)
+        decision_diagnostic = self._build_decision_diagnostic(
+            base_action=base_action,
+            memory_action=memory_action,
+            executed_action=action_text,
+            updated_options=updated_options_with_logits,
+            info=info,
+            utility_diagnostic=utility_diagnostic,
+        )
         # self.add_to_memory(state_node.state, full_response)
         self._add_to_game_history(
             state_node.state,
