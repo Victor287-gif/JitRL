@@ -186,6 +186,7 @@ class ResidualCoverageMemory:
                 self.invalid_episode_count += 1
                 continue
             self._add_episode(episode_index, episode)
+        self._consolidate_prototypes()
 
         self.reset_episode()
 
@@ -263,6 +264,100 @@ class ResidualCoverageMemory:
             if prototype.achievement_id not in completed_before:
                 completed_before.append(prototype.achievement_id)
 
+    @staticmethod
+    def _prototype_action_tokens(prototype):
+        action_tokens = set()
+        for action in prototype.successful_actions:
+            action_tokens.update(_tokens(action))
+        return action_tokens
+
+    def _should_consolidate(self, left, right):
+        if not math.isclose(left.reward, right.reward):
+            return False
+        action_similarity = _jaccard(
+            self._prototype_action_tokens(left),
+            self._prototype_action_tokens(right),
+        )
+        state_similarity = _jaccard(left.state_tokens, right.state_tokens)
+        reasoning_similarity = _jaccard(
+            left.reasoning_tokens, right.reasoning_tokens
+        )
+        action_alias = (
+            action_similarity >= 0.50
+            and state_similarity >= 0.30
+            and reasoning_similarity >= 0.15
+        )
+        context_alias = (
+            state_similarity >= 0.35
+            and reasoning_similarity >= 0.25
+        )
+        return action_alias or context_alias
+
+    def _consolidate_prototypes(self):
+        while True:
+            merge_pair = None
+            identifiers = sorted(self.achievements)
+            for position, left_id in enumerate(identifiers):
+                left = self.achievements[left_id]
+                for right_id in identifiers[position + 1:]:
+                    right = self.achievements[right_id]
+                    if self._should_consolidate(left, right):
+                        merge_pair = (left_id, right_id)
+                        break
+                if merge_pair:
+                    break
+            if not merge_pair:
+                return
+
+            left_id, right_id = merge_pair
+            left = self.achievements[left_id]
+            right = self.achievements[right_id]
+            target, source = sorted(
+                (left, right),
+                key=lambda item: (-item.support, item.achievement_id),
+            )
+            target.supporting_episode_ids.update(
+                source.supporting_episode_ids
+            )
+            target.successful_actions.update(source.successful_actions)
+            target.state_tokens.update(source.state_tokens)
+            target.reasoning_tokens.update(source.reasoning_tokens)
+            target.success_steps.extend(source.success_steps)
+            target.best_final_score = max(
+                target.best_final_score, source.best_final_score
+            )
+            target.prerequisite_achievement_ids.update(
+                source.prerequisite_achievement_ids
+            )
+            target.route_exemplars.extend(source.route_exemplars)
+            target.route_exemplars.sort(key=lambda item: (len(item), item))
+            target.route_exemplars = target.route_exemplars[:3]
+            source_id = source.achievement_id
+            target_id = target.achievement_id
+            del self.achievements[source_id]
+
+            for key, occurrences in list(self.occurrences.items()):
+                self.occurrences[key] = [
+                    AchievementOccurrence(
+                        achievement_id=(
+                            target_id
+                            if item.achievement_id == source_id
+                            else item.achievement_id
+                        ),
+                        episode_index=item.episode_index,
+                        step_index=item.step_index,
+                        reward=item.reward,
+                    )
+                    for item in occurrences
+                ]
+            for prototype in self.achievements.values():
+                if source_id in prototype.prerequisite_achievement_ids:
+                    prototype.prerequisite_achievement_ids.remove(source_id)
+                    prototype.prerequisite_achievement_ids.add(target_id)
+                prototype.prerequisite_achievement_ids.discard(
+                    prototype.achievement_id
+                )
+
     def _find_match(
         self,
         *,
@@ -281,20 +376,41 @@ class ResidualCoverageMemory:
             if not math.isclose(prototype.reward, reward):
                 continue
             action_match = normalized_action in prototype.successful_actions
+            prototype_action_tokens = set()
+            for historical_action in prototype.successful_actions:
+                prototype_action_tokens.update(_tokens(historical_action))
+            action_similarity = _jaccard(
+                _tokens(normalized_action), prototype_action_tokens
+            )
             state_similarity = _jaccard(
                 state_tokens, prototype.state_tokens
             )
             reasoning_similarity = _jaccard(
                 reasoning_tokens, prototype.reasoning_tokens
             )
-            context_match = state_similarity >= 0.55 and (
-                reasoning_similarity >= 0.20
-                or (allow_missing_reasoning and not reasoning_tokens)
+            strong_state_match = state_similarity >= 0.80
+            semantic_action_match = (
+                action_similarity >= 0.50
+                and state_similarity >= 0.20
+                and (
+                    reasoning_similarity >= 0.10
+                    or (allow_missing_reasoning and not reasoning_tokens)
+                )
+            )
+            semantic_context_match = (
+                state_similarity >= 0.55
+                and reasoning_similarity >= 0.20
+            )
+            context_match = (
+                strong_state_match
+                or semantic_action_match
+                or semantic_context_match
             )
             if not action_match and not context_match:
                 continue
             score = (
                 (1.0 if action_match else 0.0)
+                + 0.75 * action_similarity
                 + state_similarity
                 + 0.5 * reasoning_similarity
             )
