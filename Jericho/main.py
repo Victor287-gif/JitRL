@@ -42,6 +42,12 @@ def parse_args():
     parser.add_argument('--paper_eval_runs', type=int, default=None, help='Optional episode override for paper-configured pilot runs.')
     parser.add_argument('--confidence_advantage', action=argparse.BooleanOptionalAction, default=False, help='Shrink known-action advantages according to retrieved support.')
     parser.add_argument('--confidence_prior_strength', type=float, default=1.0, help='Zero-centered prior strength for confidence advantage shrinkage.')
+    parser.add_argument('--residual_coverage_memory', action=argparse.BooleanOptionalAction, default=False,
+                        help='Condition cross-episode memory on unfinished reward achievements.')
+    parser.add_argument('--residual_kappa', type=float, default=1.0,
+                        help='Independent-support prior strength for residual targets.')
+    parser.add_argument('--residual_no_progress_horizon', type=int, default=8,
+                        help='Steps without reward before the current residual target cools down.')
     parser.add_argument('--evol_temperature', default=0.8, type=float, help="Temperature for the evolutionary's LLM.")
 
     # Memory agent parameters

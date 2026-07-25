@@ -4,6 +4,7 @@ import os
 import time
 from .openai_helpers import chat_completion_with_retries
 from .cross_episode_memory import CrossEpisodeMemory
+from .residual_coverage import ResidualCoverageMemory
 from .utils import generate_trajectory_summary, generate_history_summary
 
 
@@ -29,6 +30,11 @@ class JitRLAgent:
         self.policy_beta = getattr(self.args, 'policy_beta', 1.0)
         self.confidence_advantage = getattr(self.args, 'confidence_advantage', False)
         self.confidence_prior_strength = getattr(self.args, 'confidence_prior_strength', 1.0)
+        self.residual_coverage_memory = getattr(self.args, 'residual_coverage_memory', False)
+        self.residual_kappa = getattr(self.args, 'residual_kappa', 1.0)
+        self.residual_no_progress_horizon = getattr(
+            self.args, 'residual_no_progress_horizon', 8
+        )
 
         # Cross-episode memory
         if self.enable_cross_mem:
@@ -62,9 +68,61 @@ class JitRLAgent:
             self.cross_mem_dir = None
             self.cross_mem = None
 
+        self.residual_memory = None
+        self.residual_archive_path = None
+        if self.residual_coverage_memory and self.cross_mem:
+            self.residual_archive_path = os.path.join(
+                self.cross_mem_dir, 'achievement_archive.json'
+            )
+            self._rebuild_residual_memory()
 
         # Simple loop detection buffer for scores
         self._recent_scores = []
+
+    def _rebuild_residual_memory(self):
+        if not self.residual_coverage_memory or not self.cross_mem:
+            self.residual_memory = None
+            return
+        try:
+            self.residual_memory = ResidualCoverageMemory.from_episodes(
+                self.cross_mem.load_episodes(),
+                gamma=getattr(self.args, 'gamma', 0.5),
+                kappa=self.residual_kappa,
+                no_progress_horizon=self.residual_no_progress_horizon,
+            )
+            if self.residual_archive_path:
+                self.residual_memory.save(self.residual_archive_path)
+        except Exception as exc:
+            print(f"[M3] Residual archive rebuild failed; using M1: {exc}")
+            self.residual_memory = None
+
+    def _residual_target_prompt(self):
+        if not getattr(
+            self, 'residual_coverage_memory', False
+        ) or not getattr(self, 'residual_memory', None):
+            return ""
+        try:
+            return self.residual_memory.format_target_prompt()
+        except Exception as exc:
+            print(f"[M3] Target prompt failed; using M1 prompt: {exc}")
+            return ""
+
+    def _condition_retrieval_for_residual_target(self, retrieved):
+        if not getattr(
+            self, 'residual_coverage_memory', False
+        ) or not getattr(self, 'residual_memory', None):
+            return retrieved
+        target_id = getattr(self.residual_memory, 'current_target_id', None)
+        if not target_id:
+            return retrieved
+        try:
+            return self.residual_memory.condition_retrieval(
+                retrieved, target_id
+            )
+        except Exception as exc:
+            print(f"[M3] Target credit failed; using M1 returns: {exc}")
+            return retrieved
+
     def add_to_memory(self, state, response):
         memory_entry = {"state": state, "response": response}
         self.memory.append(memory_entry)
@@ -93,6 +151,8 @@ class JitRLAgent:
     def start_episode(self):
         """
         """
+        if self.residual_coverage_memory:
+            self._rebuild_residual_memory()
         self.memory = []
         self.game_history = []
         self._recent_scores = []
@@ -249,7 +309,21 @@ class JitRLAgent:
                 r=r,
                 info=info
             )
-            
+        nearest_trajectories = (
+            self._condition_retrieval_for_residual_target(
+                nearest_trajectories
+            )
+        )
+        target_returns_by_action = {}
+        for _, _, result_dict in nearest_trajectories:
+            action = result_dict.get('action', '').strip()
+            target_value = result_dict.get('target_conditioned_return')
+            if isinstance(target_value, (int, float)):
+                target_returns_by_action[action] = max(
+                    target_returns_by_action.get(action, float('-inf')),
+                    target_value,
+                )
+
         if not nearest_trajectories:
             return {}
             
@@ -428,6 +502,12 @@ class JitRLAgent:
                         'normalized_prob': option_data.get('normalized_prob', 0),
                         'memory_support': memory_supports.get(action, 0),
                         'confidence_weight': confidence_weights.get(action, 1.0),
+                        'target_conditioned_return': (
+                            target_returns_by_action.get(action)
+                            if getattr(
+                                self, 'residual_coverage_memory', False
+                            ) else None
+                        ),
                     }
                     
                     print(f"  Action: {action}")
@@ -469,6 +549,21 @@ class JitRLAgent:
             # Add inventory even if no game history
             if current_inventory:
                 memory_text += f"\n\n[INVENTORY]\n{current_inventory}"
+        if self.residual_coverage_memory and self.residual_memory:
+            try:
+                self.residual_memory.select_target(
+                    current_state=state_node.state,
+                    current_score=(
+                        info.get('score', 0)
+                        if isinstance(info, dict) else 0
+                    ),
+                    step_count=len(self.game_history),
+                )
+            except Exception as exc:
+                print(
+                    f"[M3] Target selection failed; using M1 policy: {exc}"
+                )
+            memory_text += self._residual_target_prompt()
         # analysis_text = generate_progress_analysis_with_recommendation(self.game_history, state_node.state, self.args.llm_model, 0, 3000)
         # print("============analysis_text=============")
         # print(analysis_text)
@@ -852,13 +947,19 @@ KEY RULES:
         return options, selected_action
 
     def _add_to_game_history(self, state, action, full_response, reward=None, score=None):
-        self.game_history.append({
+        entry = {
             "state": state,
             "action": action,
             "full_response": full_response,
             "reward": reward,
             "score": score
-        })
+        }
+        if self.residual_coverage_memory and self.residual_memory:
+            try:
+                entry.update(self.residual_memory.diagnostic_snapshot())
+            except Exception as exc:
+                print(f"[M3] Step diagnostic failed: {exc}")
+        self.game_history.append(entry)
 
     def update_game_history_reward(self, reward, score):
         """Update the last entry in game history with reward and score"""
@@ -873,6 +974,36 @@ KEY RULES:
                     prev = self._recent_scores[-1]
                 delta = (score or 0) - (prev or 0)
                 self._recent_scores.append(score or 0)
+                if self.residual_coverage_memory and self.residual_memory:
+                    row = self.game_history[-1]
+                    event = {
+                        'target_completed_this_step': False,
+                        'unknown_reward_event': False,
+                        'completed_achievement_id': None,
+                    }
+                    timed_out = False
+                    try:
+                        if delta > 0:
+                            event = self.residual_memory.observe_reward(
+                                state=row.get('state', ''),
+                                action=row.get('action', ''),
+                                delta_score=delta,
+                                step_index=len(self.game_history) - 1,
+                            )
+                        else:
+                            timed_out = self.residual_memory.observe_no_progress()
+                        row.update(self.residual_memory.diagnostic_snapshot())
+                        row.update(event)
+                        if event.get('target_completed_this_step'):
+                            row['target_decision'] = 'target_completed'
+                        elif event.get('unknown_reward_event'):
+                            row['target_decision'] = 'unknown_reward'
+                        elif timed_out:
+                            row['target_decision'] = 'target_timeout'
+                        else:
+                            row['target_decision'] = 'target_active'
+                    except Exception as exc:
+                        print(f"[M3] Completion ledger failed: {exc}")
                 # Store step data for end-of-episode batch storage
                 # (removed individual step storage)
 

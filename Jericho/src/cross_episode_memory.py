@@ -629,6 +629,29 @@ class CrossEpisodeMemory:
                 'llm_reasoning': step_reasonings[i] if i < len(step_reasonings) else 'No reasoning available',
                 'step_score_source': evaluator_diagnostic['source']
             }
+            residual_fields = (
+                'residual_memory_enabled',
+                'completed_achievement_ids',
+                'target_achievement_id',
+                'target_reward',
+                'target_priority',
+                'target_support',
+                'target_historical_distance',
+                'target_conditioned_return',
+                'target_decision',
+                'target_timeout_count',
+                'target_completed_this_step',
+                'unknown_reward_event',
+                'completed_achievement_id',
+            )
+            source_entry = (
+                game_history[i]
+                if i < len(game_history) and isinstance(game_history[i], dict)
+                else {}
+            )
+            for field in residual_fields:
+                if field in source_entry:
+                    step[field] = source_entry[field]
             episode['steps'].append(step)
 
         if not success and episode['steps']:
