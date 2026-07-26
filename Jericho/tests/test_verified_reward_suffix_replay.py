@@ -175,3 +175,13 @@ def test_cache_json_round_trip(tmp_path):
 
     assert payload["version"] == 1
     assert len(payload["records"]) == len(replay.records)
+
+
+def test_new_decision_does_not_report_previous_replay_as_applied():
+    replay = VerifiedRewardSuffixReplay.from_episodes([episode()])
+    record = replay.recommend(episode()["steps"][0]["state"], ["give card id"])
+    replay.mark_applied(record, base_action="west")
+    replay.verify_pending_state(episode()["steps"][1]["state"])
+
+    assert replay.recommend("An unrelated state with no compiled record.", ["look"]) is None
+    assert replay.diagnostic_snapshot()["replay_applied"] is False

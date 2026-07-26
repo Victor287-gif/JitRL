@@ -215,6 +215,10 @@ class VerifiedRewardSuffixReplay:
         valid_actions: Iterable[Any] | None,
     ) -> ReplayRecord | None:
         self.verify_pending_state(state)
+        self.last_applied_record = None
+        self.last_event_completed = False
+        self.last_event_blocked = False
+        self.last_candidate_count = 0
         state_key = normalize_state(state)
         normalized_valid = {
             normalize_action(action): action
