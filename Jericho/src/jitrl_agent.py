@@ -177,6 +177,8 @@ class JitRLAgent:
                     final_score=score,
                     success=success
                 )
+            if self.residual_coverage_memory:
+                self._rebuild_residual_memory()
 
             # Generate prompt update recommendation based on the episode
             if self.enable_cross_mem and self.update_guiding_prompt:
