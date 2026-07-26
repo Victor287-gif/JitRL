@@ -206,6 +206,8 @@ replay_expected_reward
 replay_expected_next_state_key
 replay_transition_verified
 replay_block_reason
+replay_inventory
+replay_valid_actions
 ```
 
 Episode analysis must report:
