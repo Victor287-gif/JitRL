@@ -29,8 +29,8 @@ def episode(
         {
             "step_num": 2,
             "state": (
-                "A computer lab hums with printers and a frustrated "
-                "technician nearby."
+                "A busy computer lab hums with printers and a frustrated "
+                "technician working nearby."
             ),
             "action": "ask technician about gate",
             "delta_score": 0,
@@ -39,7 +39,7 @@ def episode(
             "step_num": 3,
             "state": (
                 "The technician stands beside several printers and a "
-                "closed manual."
+                "closed technical reference manual."
             ),
             "action": "examine printers",
             "delta_score": 5,
@@ -77,3 +77,32 @@ def test_compile_keeps_only_steps_within_reward_horizon():
 
     source_steps = {record.source_step_index for record in replay.records}
     assert source_steps == {1, 2, 3}
+
+
+def test_short_transient_state_and_zero_reward_self_loop_are_excluded():
+    item = episode()
+    item["steps"][1]["state"] = "Taken."
+    item["steps"][2]["state"] = item["steps"][3]["state"]
+    item["steps"][2]["delta_score"] = 0
+
+    replay = VerifiedRewardSuffixReplay.from_episodes(
+        [item],
+        reward_horizon=3,
+    )
+
+    assert {record.source_step_index for record in replay.records} == {0, 3}
+
+
+def test_recommend_requires_exact_anchor_and_current_valid_action():
+    low = episode(final_score=15)
+    high = episode(final_score=21)
+    high["steps"][0]["action"] = "give id card"
+    replay = VerifiedRewardSuffixReplay.from_episodes([low, high])
+    state = high["steps"][0]["state"]
+
+    assert replay.recommend(state + " changed", ["give id card"]) is None
+    assert replay.recommend(state, ["west"]) is None
+    assert replay.recommend(
+        state,
+        ["give card id", "GIVE ID CARD"],
+    ).action == "GIVE ID CARD"

@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 from typing import Any, Iterable
 import re
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "at",
+    "in",
+    "is",
+    "of",
+    "on",
+    "the",
+    "to",
+    "with",
+}
 
 
 def normalize_state(text: Any) -> str:
@@ -129,6 +143,14 @@ class VerifiedRewardSuffixReplay:
                     next_state_key = normalize_state(
                         steps[source_step_index + 1].get("state")
                     )
+                if not self._is_anchored(state_key) or not action:
+                    continue
+                source_reward = source_step.get("delta_score", 0)
+                if (
+                    not isinstance(source_reward, (int, float))
+                    or source_reward <= 0
+                ) and state_key == next_state_key:
+                    continue
                 record_id = _stable_id(
                     "record",
                     state_key,
@@ -176,5 +198,53 @@ class VerifiedRewardSuffixReplay:
         for record in self.records:
             self._index.setdefault(record.state_key, []).append(record)
 
+    def _is_anchored(self, state_key: str) -> bool:
+        content_tokens = [
+            token
+            for token in state_key.split()
+            if token not in _STOPWORDS
+            and token not in {"taken", "dropped"}
+        ]
+        return len(content_tokens) >= self.min_state_tokens
+
+    def recommend(
+        self,
+        state: Any,
+        valid_actions: Iterable[Any] | None,
+    ) -> ReplayRecord | None:
+        state_key = normalize_state(state)
+        normalized_valid = {
+            normalize_action(action): action
+            for action in (valid_actions or [])
+            if normalize_action(action)
+        }
+        candidates = [
+            record
+            for record in self._index.get(state_key, [])
+            if record.action in normalized_valid
+            and record.record_id
+            not in getattr(self, "blocked_record_ids", set())
+            and record.reward_event_id
+            not in getattr(self, "blocked_event_ids", set())
+            and record.reward_event_id
+            not in getattr(self, "completed_event_ids", set())
+        ]
+        if not candidates:
+            return None
+        best = min(
+            candidates,
+            key=lambda record: (
+                -record.source_final_score,
+                record.distance_to_reward,
+                -record.reward,
+                -record.support,
+                record.source_step_index,
+                record.record_id,
+            ),
+        )
+        return replace(best, action=str(normalized_valid[best.action]))
+
     def reset_episode(self) -> None:
-        pass
+        self.completed_event_ids: set[str] = set()
+        self.blocked_event_ids: set[str] = set()
+        self.blocked_record_ids: set[str] = set()
