@@ -13,6 +13,26 @@ except ImportError:
     print("Warning: faiss not installed. Please install with: pip install faiss-cpu")
     faiss = None
 
+M4_STEP_DIAGNOSTIC_FIELDS = (
+    "verified_replay_enabled",
+    "base_action",
+    "replay_candidate_count",
+    "replay_applied",
+    "replay_record_id",
+    "replay_reward_event_id",
+    "replay_source_episode",
+    "replay_source_final_score",
+    "replay_distance_to_reward",
+    "replay_expected_reward",
+    "replay_expected_next_state_key",
+    "replay_transition_verified",
+    "replay_block_reason",
+    "replay_event_completed",
+    "replay_event_blocked",
+    "replay_inventory",
+    "replay_valid_actions",
+)
+
 
 class CrossEpisodeMemory:
     def __init__(self, base_dir: str, gamma: float = 0.95, llm_model: str = "gpt-4", eval_llm_model: str = None, vector_dim: int = 1536, embedding_model: str = "text-embedding-ada-002", eval_max_tokens: int = 12000):
@@ -629,6 +649,10 @@ class CrossEpisodeMemory:
                 'llm_reasoning': step_reasonings[i] if i < len(step_reasonings) else 'No reasoning available',
                 'step_score_source': evaluator_diagnostic['source']
             }
+            source_entry = game_history[i]
+            for field in M4_STEP_DIAGNOSTIC_FIELDS:
+                if field in source_entry:
+                    step[field] = source_entry[field]
             episode['steps'].append(step)
 
         if not success and episode['steps']:

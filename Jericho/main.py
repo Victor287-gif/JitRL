@@ -42,6 +42,24 @@ def parse_args():
     parser.add_argument('--paper_eval_runs', type=int, default=None, help='Optional episode override for paper-configured pilot runs.')
     parser.add_argument('--confidence_advantage', action=argparse.BooleanOptionalAction, default=False, help='Shrink known-action advantages according to retrieved support.')
     parser.add_argument('--confidence_prior_strength', type=float, default=1.0, help='Zero-centered prior strength for confidence advantage shrinkage.')
+    parser.add_argument(
+        '--verified_reward_suffix_replay',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Override M1 only with exact executable reward-suffix records.',
+    )
+    parser.add_argument(
+        '--verified_replay_horizon',
+        type=int,
+        default=12,
+        help='Maximum historical distance from a positive reward event.',
+    )
+    parser.add_argument(
+        '--verified_replay_min_state_tokens',
+        type=int,
+        default=8,
+        help='Minimum non-stopword tokens required for an exact state anchor.',
+    )
     parser.add_argument('--evol_temperature', default=0.8, type=float, help="Temperature for the evolutionary's LLM.")
 
     # Memory agent parameters

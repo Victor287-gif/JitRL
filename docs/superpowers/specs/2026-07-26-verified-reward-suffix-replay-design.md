@@ -195,6 +195,7 @@ Each game-history step records:
 
 ```text
 verified_replay_enabled
+base_action
 replay_candidate_count
 replay_applied
 replay_record_id
@@ -206,6 +207,8 @@ replay_expected_reward
 replay_expected_next_state_key
 replay_transition_verified
 replay_block_reason
+replay_event_completed
+replay_event_blocked
 replay_inventory
 replay_valid_actions
 ```
