@@ -5,6 +5,7 @@ import time
 from .openai_helpers import chat_completion_with_retries
 from .cross_episode_memory import CrossEpisodeMemory
 from .utils import generate_trajectory_summary, generate_history_summary
+from .verified_reward_suffix_replay import VerifiedRewardSuffixReplay
 
 
 def normalize_action_option(action):
@@ -29,6 +30,20 @@ class JitRLAgent:
         self.policy_beta = getattr(self.args, 'policy_beta', 1.0)
         self.confidence_advantage = getattr(self.args, 'confidence_advantage', False)
         self.confidence_prior_strength = getattr(self.args, 'confidence_prior_strength', 1.0)
+        self.verified_reward_suffix_replay = getattr(
+            self.args, 'verified_reward_suffix_replay', False
+        )
+        self.verified_replay_horizon = getattr(
+            self.args, 'verified_replay_horizon', 12
+        )
+        self.verified_replay_min_state_tokens = getattr(
+            self.args, 'verified_replay_min_state_tokens', 8
+        )
+        self.verified_replay = None
+        self.verified_replay_cache_path = None
+        self._last_replay_diagnostic = {
+            "verified_replay_enabled": False,
+        }
 
         # Cross-episode memory
         if self.enable_cross_mem:
@@ -62,6 +77,8 @@ class JitRLAgent:
             self.cross_mem_dir = None
             self.cross_mem = None
 
+        if self.verified_reward_suffix_replay and self.cross_mem:
+            self._rebuild_verified_replay()
 
         # Simple loop detection buffer for scores
         self._recent_scores = []
@@ -89,6 +106,77 @@ class JitRLAgent:
             return summary
         else:
             return ""
+
+    def _rebuild_verified_replay(self):
+        if not (
+            self.verified_reward_suffix_replay
+            and self.cross_mem
+            and self.cross_mem_dir
+        ):
+            self.verified_replay = None
+            return None
+        episodes = self.cross_mem.load_episodes()
+        self.verified_replay = VerifiedRewardSuffixReplay.from_episodes(
+            episodes,
+            reward_horizon=self.verified_replay_horizon,
+            min_state_tokens=self.verified_replay_min_state_tokens,
+        )
+        self.verified_replay_cache_path = os.path.join(
+            self.cross_mem_dir,
+            "verified_reward_suffix_cache.json",
+        )
+        self.verified_replay.save(self.verified_replay_cache_path)
+        return self.verified_replay
+
+    def _record_replay_verification(self, verification):
+        if not self.game_history or not isinstance(verification, dict):
+            return
+        if verification.get("verified") is None:
+            return
+        row = self.game_history[-1]
+        row["replay_transition_verified"] = verification["verified"]
+        if verification.get("block_reason"):
+            row["replay_block_reason"] = verification["block_reason"]
+
+    def _apply_verified_replay(self, state, base_action, info=None):
+        base_action = normalize_action_option(base_action)
+        info = info if isinstance(info, dict) else {}
+        raw_valid_actions = info.get("valid", [])
+        valid_actions = (
+            list(raw_valid_actions)
+            if isinstance(raw_valid_actions, (list, tuple))
+            else []
+        )
+        common_diagnostic = {
+            "verified_replay_enabled": bool(
+                self.verified_reward_suffix_replay
+                and self.verified_replay is not None
+            ),
+            "base_action": base_action,
+            "replay_inventory": info.get("inv"),
+            "replay_valid_actions": valid_actions,
+        }
+        if not common_diagnostic["verified_replay_enabled"]:
+            self._last_replay_diagnostic = common_diagnostic
+            return base_action
+
+        verification = self.verified_replay.verify_pending_state(state)
+        self._record_replay_verification(verification)
+        record = self.verified_replay.recommend(state, valid_actions)
+        if record is not None and record.action not in valid_actions:
+            record = None
+        if record is not None:
+            self.verified_replay.mark_applied(
+                record,
+                base_action=base_action,
+            )
+            action = record.action
+        else:
+            action = base_action
+        diagnostic = self.verified_replay.diagnostic_snapshot(record)
+        diagnostic.update(common_diagnostic)
+        self._last_replay_diagnostic = diagnostic
+        return normalize_action_option(action)
     
     def start_episode(self):
         """
@@ -96,6 +184,8 @@ class JitRLAgent:
         self.memory = []
         self.game_history = []
         self._recent_scores = []
+        if self.verified_reward_suffix_replay and self.cross_mem:
+            self._rebuild_verified_replay()
         print(f"Using initial prompt: '{self.guiding_prompt}'")
 
         # Save the guiding prompt at the start of each episode
@@ -107,6 +197,9 @@ class JitRLAgent:
         End an episode: update the current node's score and game history.
         """
         print(f"Ending episode with score: {score}.")
+        if self.verified_reward_suffix_replay and self.verified_replay:
+            verification = self.verified_replay.verify_pending_state(state)
+            self._record_replay_verification(verification)
                     # Store complete episode in cross-episode memory
         if self.game_history:
             # Determine if episode was successful (score > 0 or won)
@@ -117,6 +210,8 @@ class JitRLAgent:
                     final_score=score,
                     success=success
                 )
+            if self.verified_reward_suffix_replay and self.cross_mem:
+                self._rebuild_verified_replay()
 
             # Generate prompt update recommendation based on the episode
             if self.enable_cross_mem and self.update_guiding_prompt:
@@ -804,8 +899,15 @@ KEY RULES:
             best_corrected_option = max(updated_options_with_logits.items(), key=lambda x: x[1].get('corrected_logprob', float('-inf')))
             best_option_num, best_option_data = best_corrected_option
             action_text = best_option_data['action']
+        base_action = normalize_action_option(action_text)
+        action_text = self._apply_verified_replay(
+            state=state_node.state,
+            base_action=base_action,
+            info=info,
+        )
         # self.add_to_memory(state_node.state, full_response)
         self._add_to_game_history(state_node.state, action_text, full_response)
+        self.game_history[-1].update(self._last_replay_diagnostic)
 
         return action_text.strip(), full_response
 
@@ -873,6 +975,27 @@ KEY RULES:
                     prev = self._recent_scores[-1]
                 delta = (score or 0) - (prev or 0)
                 self._recent_scores.append(score or 0)
+                if (
+                    self.verified_reward_suffix_replay
+                    and self.verified_replay is not None
+                ):
+                    row = self.game_history[-1]
+                    outcome = self.verified_replay.observe_outcome(
+                        state=row.get("state", ""),
+                        action=row.get("action", ""),
+                        delta_score=delta,
+                    )
+                    row.update(
+                        self.verified_replay.diagnostic_snapshot()
+                    )
+                    row["replay_event_completed"] = bool(
+                        outcome.get("event_completed")
+                    )
+                    row["replay_event_blocked"] = bool(
+                        outcome.get("event_blocked")
+                    )
+                    if outcome.get("block_reason"):
+                        row["replay_block_reason"] = outcome["block_reason"]
                 # Store step data for end-of-episode batch storage
                 # (removed individual step storage)
 
