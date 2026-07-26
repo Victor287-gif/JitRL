@@ -1,3 +1,5 @@
+import json
+
 from src.verified_reward_suffix_replay import VerifiedRewardSuffixReplay
 
 
@@ -106,3 +108,70 @@ def test_recommend_requires_exact_anchor_and_current_valid_action():
         state,
         ["give card id", "GIVE ID CARD"],
     ).action == "GIVE ID CARD"
+
+
+def test_transition_mismatch_blocks_record_for_episode():
+    replay = VerifiedRewardSuffixReplay.from_episodes([episode()])
+    record = replay.recommend(
+        episode()["steps"][0]["state"],
+        ["give card id"],
+    )
+    replay.mark_applied(record, base_action="west")
+    result = replay.verify_pending_state("A different and unrelated room.")
+
+    assert result["verified"] is False
+    assert record.record_id in replay.blocked_record_ids
+    assert replay.applied_count == 1
+    assert replay.transition_failure_count == 1
+
+
+def test_expected_transition_is_verified():
+    replay = VerifiedRewardSuffixReplay.from_episodes([episode()])
+    record = replay.recommend(episode()["steps"][0]["state"], ["give card id"])
+    replay.mark_applied(record, base_action="give card id")
+    result = replay.verify_pending_state(episode()["steps"][1]["state"])
+
+    assert result["verified"] is True
+    assert replay.transition_success_count == 1
+
+
+def test_positive_terminal_reward_extinguishes_all_event_prefixes():
+    replay = VerifiedRewardSuffixReplay.from_episodes([episode()])
+    terminal = next(record for record in replay.records if record.distance_to_reward == 0)
+    replay.mark_applied(terminal, base_action="west")
+    result = replay.observe_outcome(
+        state=episode()["steps"][3]["state"],
+        action="examine printers",
+        delta_score=5,
+    )
+
+    assert result["event_completed"] is True
+    assert terminal.reward_event_id in replay.completed_event_ids
+    assert replay.recommend(
+        episode()["steps"][2]["state"],
+        ["ask technician about gate"],
+    ) is None
+
+
+def test_zero_terminal_reward_blocks_event_for_episode():
+    replay = VerifiedRewardSuffixReplay.from_episodes([episode()])
+    terminal = next(record for record in replay.records if record.distance_to_reward == 0)
+    replay.mark_applied(terminal, base_action="west")
+    result = replay.observe_outcome(
+        state=episode()["steps"][3]["state"],
+        action="examine printers",
+        delta_score=0,
+    )
+
+    assert result["event_completed"] is False
+    assert terminal.reward_event_id in replay.blocked_event_ids
+
+
+def test_cache_json_round_trip(tmp_path):
+    replay = VerifiedRewardSuffixReplay.from_episodes([episode()])
+    path = tmp_path / "verified_reward_suffix_cache.json"
+    replay.save(path)
+    payload = json.loads(path.read_text())
+
+    assert payload["version"] == 1
+    assert len(payload["records"]) == len(replay.records)

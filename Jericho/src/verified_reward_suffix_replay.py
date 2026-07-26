@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import hashlib
+import json
+from pathlib import Path
 from typing import Any, Iterable
 import re
 
@@ -212,6 +214,7 @@ class VerifiedRewardSuffixReplay:
         state: Any,
         valid_actions: Iterable[Any] | None,
     ) -> ReplayRecord | None:
+        self.verify_pending_state(state)
         state_key = normalize_state(state)
         normalized_valid = {
             normalize_action(action): action
@@ -229,8 +232,10 @@ class VerifiedRewardSuffixReplay:
             and record.reward_event_id
             not in getattr(self, "completed_event_ids", set())
         ]
+        self.last_candidate_count = len(candidates)
         if not candidates:
             return None
+        self.opportunity_count += 1
         best = min(
             candidates,
             key=lambda record: (
@@ -248,3 +253,193 @@ class VerifiedRewardSuffixReplay:
         self.completed_event_ids: set[str] = set()
         self.blocked_event_ids: set[str] = set()
         self.blocked_record_ids: set[str] = set()
+        self.pending_record: ReplayRecord | None = None
+        self.last_applied_record: ReplayRecord | None = None
+        self.opportunity_count = 0
+        self.applied_count = 0
+        self.disagreement_count = 0
+        self.transition_success_count = 0
+        self.transition_failure_count = 0
+        self.reward_completion_count = 0
+        self.last_candidate_count = 0
+        self.last_transition_verified: bool | None = None
+        self.last_block_reason: str | None = None
+        self.last_event_completed = False
+        self.last_event_blocked = False
+
+    def mark_applied(
+        self,
+        record: ReplayRecord | None,
+        base_action: Any = "",
+    ) -> dict[str, Any]:
+        if record is None:
+            return {"applied": False, "record_id": None}
+        self.applied_count += 1
+        if normalize_action(base_action) != normalize_action(record.action):
+            self.disagreement_count += 1
+        self.pending_record = record
+        self.last_applied_record = record
+        self.last_transition_verified = None
+        self.last_block_reason = None
+        self.last_event_completed = False
+        self.last_event_blocked = False
+        return {
+            "applied": True,
+            "record_id": record.record_id,
+            "reward_event_id": record.reward_event_id,
+        }
+
+    def verify_pending_state(self, state: Any) -> dict[str, Any]:
+        record = self.pending_record
+        if record is None:
+            return {"verified": None, "record_id": None}
+        verified = normalize_state(state) == record.next_state_key
+        if verified:
+            self.transition_success_count += 1
+            self.last_block_reason = None
+        else:
+            self.transition_failure_count += 1
+            self.blocked_record_ids.add(record.record_id)
+            self.last_block_reason = "next_state_mismatch"
+        self.last_transition_verified = verified
+        self.pending_record = None
+        return {
+            "verified": verified,
+            "record_id": record.record_id,
+            "expected_next_state_key": record.next_state_key,
+            "actual_state_key": normalize_state(state),
+            "block_reason": self.last_block_reason,
+        }
+
+    def observe_outcome(
+        self,
+        state: Any,
+        action: Any,
+        delta_score: Any,
+    ) -> dict[str, Any]:
+        state_key = normalize_state(state)
+        action_key = normalize_action(action)
+        try:
+            observed_reward = float(delta_score or 0)
+        except (TypeError, ValueError):
+            observed_reward = 0.0
+
+        matching_events = {
+            record.reward_event_id
+            for record in self.records
+            if record.distance_to_reward == 0
+            and record.state_key == state_key
+            and normalize_action(record.action) == action_key
+            and observed_reward > 0
+            and abs(record.reward - observed_reward) < 1e-9
+        }
+        new_completions = matching_events - self.completed_event_ids
+        if new_completions:
+            self.completed_event_ids.update(new_completions)
+            self.blocked_event_ids.difference_update(new_completions)
+            self.reward_completion_count += len(new_completions)
+
+        blocked_event_id = None
+        applied = self.last_applied_record
+        if (
+            applied is not None
+            and applied.distance_to_reward == 0
+            and applied.state_key == state_key
+            and normalize_action(applied.action) == action_key
+            and applied.reward_event_id not in matching_events
+        ):
+            blocked_event_id = applied.reward_event_id
+            self.blocked_event_ids.add(blocked_event_id)
+            self.last_block_reason = "terminal_reward_mismatch"
+
+        self.last_event_completed = bool(new_completions)
+        self.last_event_blocked = blocked_event_id is not None
+        return {
+            "event_completed": self.last_event_completed,
+            "completed_event_ids": sorted(new_completions),
+            "event_blocked": self.last_event_blocked,
+            "blocked_event_id": blocked_event_id,
+            "block_reason": self.last_block_reason,
+        }
+
+    def diagnostic_snapshot(
+        self,
+        record: ReplayRecord | None = None,
+    ) -> dict[str, Any]:
+        selected = record or self.last_applied_record
+        return {
+            "replay_candidate_count": self.last_candidate_count,
+            "replay_applied": selected is not None,
+            "replay_record_id": selected.record_id if selected else None,
+            "replay_reward_event_id": (
+                selected.reward_event_id if selected else None
+            ),
+            "replay_source_episode": (
+                selected.source_episode_index if selected else None
+            ),
+            "replay_source_final_score": (
+                selected.source_final_score if selected else None
+            ),
+            "replay_distance_to_reward": (
+                selected.distance_to_reward if selected else None
+            ),
+            "replay_expected_reward": (
+                selected.reward if selected else None
+            ),
+            "replay_expected_next_state_key": (
+                selected.next_state_key if selected else None
+            ),
+            "replay_transition_verified": self.last_transition_verified,
+            "replay_block_reason": self.last_block_reason,
+            "replay_event_completed": self.last_event_completed,
+            "replay_event_blocked": self.last_event_blocked,
+        }
+
+    def json_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "reward_horizon": self.reward_horizon,
+            "min_state_tokens": self.min_state_tokens,
+            "valid_episode_count": self.valid_episode_count,
+            "invalid_episode_count": self.invalid_episode_count,
+            "records": [
+                {
+                    "record_id": record.record_id,
+                    "reward_event_id": record.reward_event_id,
+                    "source_episode_index": record.source_episode_index,
+                    "source_final_score": record.source_final_score,
+                    "source_step_index": record.source_step_index,
+                    "reward_step_index": record.reward_step_index,
+                    "distance_to_reward": record.distance_to_reward,
+                    "reward": record.reward,
+                    "state_key": record.state_key,
+                    "action": record.action,
+                    "next_state_key": record.next_state_key,
+                    "supporting_episode_ids": sorted(
+                        record.supporting_episode_ids
+                    ),
+                }
+                for record in self.records
+            ],
+            "episode_ledger": {
+                "opportunities": self.opportunity_count,
+                "applied": self.applied_count,
+                "disagreements": self.disagreement_count,
+                "transition_successes": self.transition_success_count,
+                "transition_failures": self.transition_failure_count,
+                "reward_completions": self.reward_completion_count,
+                "completed_event_ids": sorted(self.completed_event_ids),
+                "blocked_event_ids": sorted(self.blocked_event_ids),
+                "blocked_record_ids": sorted(self.blocked_record_ids),
+            },
+        }
+
+    def save(self, path: str | Path) -> None:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(f"{destination.name}.tmp")
+        temporary.write_text(
+            json.dumps(self.json_dict(), indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary.replace(destination)
